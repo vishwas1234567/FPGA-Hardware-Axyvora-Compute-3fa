@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ShrikeFi 3FA</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/vendor/qrcode.min.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">◆</span>
+    <div>
+      <h1>ShrikeFi 3FA</h1>
+      <p class="sub">Password · Authenticator app · Shrike-fi hardware key</p>
+    </div>
+  </div>
+  <div id="devPill" class="pill off" title="Shrike-fi board">board: not connected</div>
+</header>
+
+<main class="layout">
+  <!-- ================================================== auth / account -->
+  <section class="card main">
+    <ol class="factors" id="factors">
+      <li data-f="pw"><span>1</span>Password</li>
+      <li data-f="totp"><span>2</span>Authenticator</li>
+      <li data-f="key"><span>3</span>Hardware key</li>
+    </ol>
+
+    <div id="msg" class="msg" role="alert" hidden></div>
+
+    <!-- landing -->
+    <div class="view" id="v-home">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="login" role="tab">Sign in</button>
+        <button class="tab" data-tab="register" role="tab">Create account</button>
+      </div>
+      <form id="f-login" class="form">
+        <label>Username <input name="username" autocomplete="username" required></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <button class="primary" type="submit">Continue</button>
+      </form>
+      <form id="f-register" class="form" hidden>
+        <label>Username <input name="username" autocomplete="username" pattern="[a-zA-Z0-9_.\-]{3,32}" required></label>
+        <label>Password <small>(10+ characters)</small>
+          <input name="password" type="password" autocomplete="new-password" minlength="10" required></label>
+        <label>Repeat password <input name="password2" type="password" autocomplete="new-password" required></label>
+        <button class="primary" type="submit">Create account</button>
+      </form>
+    </div>
+
+    <!-- login step 2 -->
+    <div class="view" id="v-totp" hidden>
+      <h2>Authenticator code</h2>
+      <p>Open Google Authenticator (or Authy, 1Password…) and enter the 6-digit code for <b class="uname"></b>.</p>
+      <form id="f-totp" class="form">
+        <input name="code" class="otp" inputmode="numeric" autocomplete="one-time-code" pattern="\d{6}" maxlength="6" required>
+        <button class="primary" type="submit">Verify</button>
+      </form>
+      <button class="link" data-action="logout">Cancel</button>
+    </div>
+
+    <!-- registration step 2 -->
+    <div class="view" id="v-reg-totp" hidden>
+      <h2>Link your authenticator app</h2>
+      <p>Scan this code with Google Authenticator, Authy or another TOTP app, then type the 6-digit code it shows.</p>
+      <div class="qrbox"><div id="qr"></div></div>
+      <details><summary>Can't scan? Enter the key manually</summary>
+        <code id="totpSecret" class="secret"></code>
+      </details>
+      <form id="f-reg-totp" class="form">
+        <input name="code" class="otp" inputmode="numeric" autocomplete="one-time-code" pattern="\d{6}" maxlength="6" required>
+        <button class="primary" type="submit">Confirm</button>
+      </form>
+      <button class="link" data-action="logout">Cancel registration</button>
+    </div>
+
+    <!-- security key (register or login) -->
+    <div class="view" id="v-key" hidden>
+      <h2 id="keyTitle">Use your Shrike-fi key</h2>
+      <p id="keyIntro"></p>
+      <ol class="steps">
+        <li id="ks-conn">Connect the board (USB)</li>
+        <li id="ks-unlock">Unlock it: device PIN, then press the board's button</li>
+        <li id="ks-match">Compare the match codes, then press the button again to approve</li>
+      </ol>
+      <div class="match" id="matchBox" hidden>
+        <div><small>This website says</small><b id="codeServer">——— ———</b></div>
+        <div><small>Your board says</small><b id="codeDevice">waiting…</b></div>
+        <p id="matchVerdict" class="verdict"></p>
+      </div>
+      <label id="keyNameWrap" hidden>Name for this key <input id="keyName" maxlength="40" value="Shrike-fi key"></label>
+      <button class="primary" id="btnUseKey">Use security key</button>
+      <div class="alt">
+        <button class="link" id="btnRecovery" hidden>Lost your board? Use a recovery code</button>
+        <button class="link" data-action="logout">Cancel</button>
+      </div>
+      <form id="f-recovery" class="form" hidden>
+        <label>Recovery code <input name="code" autocomplete="off" placeholder="xxxxx-xxxxx" required></label>
+        <button class="primary" type="submit">Use recovery code</button>
+      </form>
+    </div>
+
+    <!-- recovery codes after registration / regeneration -->
+    <div class="view" id="v-codes" hidden>
+      <h2>Save your recovery codes</h2>
+      <p>Each code works <b>once</b>, in place of the hardware key, and only after your password and authenticator code. Store them offline. They will not be shown again.</p>
+      <ul class="codes" id="codeList"></ul>
+      <div class="row">
+        <button id="btnDlCodes">Download .txt</button>
+        <button class="primary" id="btnCodesDone">I have saved them</button>
+      </div>
+    </div>
+
+    <!-- account -->
+    <div class="view" id="v-account" hidden>
+      <div class="row between">
+        <h2>Signed in as <span class="uname"></span></h2>
+        <button data-action="logout">Sign out</button>
+      </div>
+      <p class="ok">✓ All three factors verified.</p>
+      <p id="presence" class="presence"></p>
+
+      <h3>Security keys</h3>
+      <p class="hint">Register more than one board so that losing one does not lock you out. A login works with any registered key. Its signature, credential, device id and counter must all match.</p>
+      <div class="tablewrap">
+        <table class="keys">
+          <thead><tr><th>Name</th><th>Device</th><th>Uses</th><th>Last used</th><th></th></tr></thead>
+          <tbody id="keyRows"></tbody>
+        </table>
+      </div>
+      <button id="btnAddKey">+ Add another security key</button>
+
+      <h3>Recovery codes</h3>
+      <p><span id="recLeft"></span> unused. <button class="link" id="btnRegen">Generate new codes</button></p>
+
+      <h3>Recent activity</h3>
+      <ul class="events" id="events"></ul>
+    </div>
+  </section>
+
+  <!-- ================================================== board panel -->
+  <aside class="card device">
+    <h2>Shrike-fi board</h2>
+    <p id="devHint" class="hint">Works in Chrome or Edge over USB (Web Serial). Close the Arduino Serial Monitor first.</p>
+    <button id="btnConnect">Connect board</button>
+    <dl class="kv" id="devInfo" hidden>
+      <dt>Device id</dt><dd id="devId">—</dd>
+      <dt>Firmware</dt><dd id="devFw">—</dd>
+      <dt>State</dt><dd id="devState">locked</dd>
+    </dl>
+    <form id="f-pin" class="form" hidden>
+      <label>Device PIN <input name="pin" type="password" inputmode="numeric" pattern="\d{6}" maxlength="6" autocomplete="off" required></label>
+      <button type="submit">Unlock board</button>
+    </form>
+    <div id="pressHint" class="press" hidden>Press the button on the board<br><small>(LED blinking)</small></div>
+    <details class="log">
+      <summary>Serial log</summary>
+      <pre id="log"></pre>
+    </details>
+  </aside>
+</main>
+</body>
+</html>
