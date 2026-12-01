@@ -48,6 +48,7 @@ import hashlib
 import json
 
 FLAGS_UP_UV_BOOT = 0x15
+LINE_MAX = 2047          # longest command line the firmware accepts (lineBuf[2048] incl. NUL)
 
 
 def sha256(*parts: bytes) -> bytes:

@@ -150,3 +150,91 @@ test("wrong PIN is reported, the board stays locked", async () => {
   assert.equal(key.ready, false);
   await key.disconnect();
 });
+
+// ------------------------------------------------------------- Bluetooth LE --
+class FakeBle {
+  constructor(board) {
+    this.board = board;
+    this.writes = [];
+    const self = this;
+    this.tx = new EventTarget();
+    this.tx.startNotifications = async () => {};
+    let buf = "";
+    this.rx = {
+      async writeValueWithResponse(bytes) {
+        self.writes.push(bytes.length);
+        buf += new TextDecoder().decode(bytes);
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i); buf = buf.slice(i + 1);
+          if (line.trim()) self.board.handle(line, (l) => self.notify(l));
+        }
+      },
+    };
+    this.device = new EventTarget();
+    this.device.name = "axyvoracomputelabs";
+    this.device.gatt = {
+      connected: false,
+      connect: async () => { this.device.gatt.connected = true; return { getPrimaryService: async () => ({ getCharacteristic: async (u) => (u.startsWith("6e400002") ? this.rx : this.tx) }) }; },
+      disconnect: () => { this.device.gatt.connected = false; },
+    };
+  }
+  notify(line) {
+    if (!this.device.gatt.connected) return;
+    const bytes = new TextEncoder().encode(line + "\r\n");
+    for (let i = 0; i < bytes.length; i += 20) {                // BLE notifications arrive in pieces
+      this.tx.value = new DataView(bytes.slice(i, i + 20).buffer);
+      this.tx.dispatchEvent(new Event("characteristicvaluechanged"));
+    }
+  }
+  drop() { this.device.gatt.connected = false; this.device.dispatchEvent(new Event("gattserverdisconnected")); }
+}
+
+function makeBle(board) {
+  const ble = new FakeBle(board);
+  const bluetooth = { requestDevice: async () => ble.device, getDevices: async () => [ble.device] };
+  const key = new ShrikeKey({ serial: null, bluetooth, reconnectMs: 50 });
+  return { ble, key };
+}
+
+test("bluetooth: connect, unlock, long commands are chunked", async () => {
+  const board = new FakeBoard();
+  const { ble, key } = makeBle(board);
+  await key.connectBluetooth();
+  assert.equal(key.transport, "ble");
+  assert.equal(key.name, "axyvoracomputelabs");
+  await key.unlock("123456");
+  assert.equal(key.ready, true);
+  const long = "sk ping " + "a".repeat(64) + " " + "b".repeat(64);
+  const r = await key.request(long, { ops: ["ping"] });
+  assert.equal(r.op, "ping");
+  assert.ok(ble.writes.every((n) => n <= 180), "each BLE write fits one chunk");
+  await key.disconnect();
+});
+
+test("bluetooth: link loss reconnects by itself", async () => {
+  const { ble, key } = makeBle(new FakeBoard());
+  await key.connectBluetooth();
+  ble.drop();
+  await sleep(20);
+  assert.equal(key.connected, false);
+  for (let i = 0; i < 40 && !(key.connected && key.info); i++) await sleep(25);
+  assert.equal(key.connected, true);
+  assert.equal(key.transport, "ble");
+  await key.disconnect();
+});
+
+test("rejects a command longer than the board's line buffer", async () => {
+  const { key } = makeBle(new FakeBoard());
+  await key.connectBluetooth();
+  await assert.rejects(key.request("x".repeat(2048)), /too long/);
+  await key.disconnect();
+});
+
+test("vault list parsing", () => {
+  const b = (s) => ShrikeKey.b64u(new TextEncoder().encode(s));
+  const list = ShrikeKey.parseOtpList(`0:${b("alice@gmail.com")}:${b("Google")}:6:30:SHA1,3:${b("bob")}:${b("-")}:8:60:SHA256`);
+  assert.deepEqual(list[0], { idx: 0, label: "alice@gmail.com", issuer: "Google", digits: 6, period: 30, algorithm: "SHA1" });
+  assert.equal(list[1].issuer, "");
+  assert.equal(list[1].digits, 8);
+});

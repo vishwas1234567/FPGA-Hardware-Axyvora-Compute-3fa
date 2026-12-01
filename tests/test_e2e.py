@@ -442,5 +442,22 @@ class E2E(unittest.TestCase):
         self.assertEqual((st, r.get("error")), (403, "bad origin"))
 
 
+    def test_commands_fit_firmware_line_buffer(self):
+        """Regression: 'sk auth' is 202 chars and overflowed the old 200-byte buffer."""
+        dev = SimDevice()
+        rp, cdh = skp.rp_id_hash("localhost").hex(), os.urandom(32).hex()
+        reg = skp.parse_line(dev.command(f"sk register {rp} {cdh}"))
+        line = f"sk auth {rp} {cdh} {reg['cred']}"
+        self.assertGreater(len(line), 199)
+        self.assertEqual(skp.parse_line(dev.command(line))["status"], "OK")
+        # the longest Sign-In with Ethereum message the server can produce, hex-encoded
+        import eth
+        msg = eth.siwe_message("a" * 253, "0x" + "a" * 40, "https://" + "a" * 253, 2 ** 53 - 1,
+                               "f" * 24, "2026-12-01T00:00:00Z", "2026-12-01T00:05:00Z",
+                               "x" * 120).encode()
+        self.assertLessEqual(len("eth sign " + msg.hex()), skp.LINE_MAX)
+        self.assertEqual(dev.command("x" * (skp.LINE_MAX + 1)), "SK ERR line-too-long")
+
+
 if __name__ == "__main__":
     unittest.main()

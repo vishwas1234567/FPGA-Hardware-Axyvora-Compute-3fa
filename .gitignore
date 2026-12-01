@@ -3,3 +3,4 @@ firmware/ShrikeFi_3FA_Wallet/shrike_config.h
 build/
 server/shrike3fa.db*
 __pycache__/
+.env

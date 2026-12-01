@@ -1,0 +1,50 @@
+# Production: app + Caddy (automatic HTTPS from Let's Encrypt).
+#   cp deploy/.env.example .env   # set SHRIKE_DOMAIN and ACME_EMAIL
+#   docker compose up -d --build
+# DNS for SHRIKE_DOMAIN must point at this server, ports 80 and 443 open.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      SHRIKE_ORIGIN: https://${SHRIKE_DOMAIN:?set SHRIKE_DOMAIN in .env}
+      SHRIKE_RP_ID: ${SHRIKE_DOMAIN}
+      SHRIKE_ALLOWED_DEVICES: ${SHRIKE_ALLOWED_DEVICES:-}
+      SHRIKE_REQUIRE_UV: ${SHRIKE_REQUIRE_UV:-0}
+      SHRIKE_SIWE_STATEMENT: ${SHRIKE_SIWE_STATEMENT:-Sign in to ShrikeFi 3FA. This request costs nothing and sends no transaction.}
+    volumes:
+      - shrike-data:/data
+    expose:
+      - "8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      SHRIKE_DOMAIN: ${SHRIKE_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  shrike-data:
+  caddy-data:
+  caddy-config:

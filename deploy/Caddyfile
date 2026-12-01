@@ -1,0 +1,12 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$SHRIKE_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:8080 {
+		# overwrite (not append) so a client cannot spoof its IP for the rate limiter
+		header_up X-Forwarded-For {remote_host}
+	}
+	header -Server
+}

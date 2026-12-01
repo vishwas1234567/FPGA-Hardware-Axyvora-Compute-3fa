@@ -1,6 +1,8 @@
 "use strict";
 /* ShrikeFi 3FA web client.
- * Talks to the server over fetch() and to the Shrike-fi board over Web Serial.
+ * Talks to the server over fetch(), to the Shrike-fi board over Web Serial (USB) or
+ * Web Bluetooth, to passkeys / FIDO2 keys over WebAuthn, and to Ethereum wallets
+ * over EIP-1193 (window.ethereum).
  * Protocol: server/sk_protocol.py. The board only sees hashes; the server
  * verifies every signature, so this page can never forge a factor. */
 
@@ -79,7 +81,7 @@ function onBoardConnected() {
   }
 }   // "Use security key" pressed while locked: continue right after PIN + button
 const VIEWS = ["v-home", "v-totp", "v-reg-totp", "v-key", "v-codes", "v-account"];
-const state = { stage: null, username: null, keyMode: null, codesNext: null };
+const state = { stage: null, username: null, keyMode: null, codesNext: null, keyKinds: null };
 
 const ui = {
   show(id) {
@@ -103,8 +105,10 @@ const ui = {
   device() {
     const pill = $("devPill");
     pill.className = "pill " + (!dev.connected ? "off" : dev.ready ? "ready" : "on");
-    pill.textContent = !dev.connected ? "board: not connected" : `${dev.name}: ${dev.ready ? "unlocked" : dev.starting ? "starting…" : "locked"}`;
-    $("btnConnect").hidden = dev.connected;
+    pill.textContent = !dev.connected ? "board: not connected"
+      : `${dev.name}${dev.transport === "ble" ? " (BT)" : ""}: ${dev.ready ? "unlocked" : dev.starting ? "starting…" : "locked"}`;
+    $("btnConnect").hidden = dev.connected || !ShrikeKey.supportsSerial();
+    $("btnConnectBle").hidden = dev.connected || !ShrikeKey.supportsBluetooth();
     $("devInfo").hidden = !dev.connected;
     $("f-pin").hidden = !dev.connected || dev.ready;
     if (dev.info) {
@@ -170,7 +174,8 @@ $("f-totp").addEventListener("submit", (ev) => {
   ev.preventDefault();
   guarded(ev.submitter, async () => {
     try {
-      await api("/api/login/totp", { code: formData(ev.target).code });
+      const r = await api("/api/login/totp", { code: formData(ev.target).code });
+      state.keyKinds = r.keyKinds || null;
     } catch (e) {
       ev.target.reset();
       if (e.status === 403 || e.status === 429) { await route(); }
@@ -232,11 +237,20 @@ function openKey(mode) {
   $("btnRecovery").hidden = mode !== "login";
   $("f-recovery").hidden = true;
   $("matchBox").hidden = true;
-  $("btnUseKey").textContent = reg ? "Register security key" : "Use security key";
+  $("btnUseKey").textContent = reg ? "Register Shrike board" : "Use Shrike board";
+  $("btnPasskey").textContent = reg ? "Register passkey or FIDO2 key" : "Use passkey or FIDO2 key";
+  const kinds = state.keyKinds;
+  const hasBoard = reg || !kinds || kinds.includes("shrike");
+  $("btnUseKey").hidden = !hasBoard || !ShrikeKey.supported();
+  $("btnPasskey").hidden = !Passkey.supported() || (!reg && kinds && !kinds.includes("webauthn"));
+  $("passkeyHint").hidden = $("btnPasskey").hidden;
+  if ($("btnUseKey").hidden && $("btnPasskey").hidden) {
+    $("keyIntro").textContent = "This browser cannot reach your board or passkeys. Open this page in Chrome, Edge, Safari or Firefox, or use a recovery code.";
+  }
   ui.device();
   ui.show("v-key");
   // board already unlocked: start straight away, no extra click
-  if (mode === "login" && dev.connected && dev.ready) startKey();
+  if (mode === "login" && hasBoard && dev.connected && dev.ready) startKey();
   else if (mode === "login" && dev.connected) { keyAfterUnlock = true; $("f-pin").querySelector("input").focus(); }
 }
 
@@ -259,7 +273,11 @@ function showMatch(serverCode) {
 function startKey() { if (!keyRunning) $("btnUseKey").click(); }
 
 async function ensureBoard() {
-  if (!dev.connected) await dev.connect();
+  if (!dev.connected) {
+    if (ShrikeKey.supportsSerial()) await dev.connect();
+    else if (ShrikeKey.supportsBluetooth()) await dev.connectBluetooth();
+    else throw new Error("This browser cannot reach the board directly. Use 'passkey or FIDO2 key' (the board in FIDO2 mode over USB-C).");
+  }
   if (!dev.info) await dev.refreshInfo();
   if (!dev.ready) {
     keyAfterUnlock = true;
@@ -352,8 +370,9 @@ async function openAccount() {
   tb.textContent = "";
   for (const k of a.keys) {
     const tr = document.createElement("tr");
-    const mine = dev.info && dev.info.device === k.deviceId;
-    const cells = [mine ? `${k.name} (this board)` : k.name, null, String(k.counter), ago(k.lastUsed)];
+    const mine = k.kind === "shrike" && dev.info && dev.info.device === k.deviceId;
+    const label = k.kind === "webauthn" ? `${k.name} · passkey` : k.name;
+    const cells = [mine ? `${label} (this board)` : label, null, String(k.counter), ago(k.lastUsed)];
     cells.forEach((txt, i) => {
       const td = document.createElement("td");
       if (i === 1) { const c = document.createElement("code"); c.textContent = k.deviceId.slice(0, 12) + "…"; c.title = k.deviceId; td.appendChild(c); }
@@ -380,7 +399,11 @@ async function openAccount() {
     tb.appendChild(tr);
   }
   $("recLeft").textContent = `${a.recoveryLeft} of 10`;
-  if (a.bootId) {
+  renderWallets(a.wallets || []);
+  if (a.auth === "webauthn") {
+    stopPresence();
+    presenceView("good", "Signed in with a passkey / FIDO2 key. This session follows the normal 15-minute idle timeout.");
+  } else if (a.bootId) {
     presenceView("good", `Bound to this power-on of your board (boot key ${a.bootId}). Unplugging or restarting the board signs you out.`);
     startPresence();
   } else {
@@ -481,6 +504,7 @@ document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click",
 
 // ======================================================= board panel ==
 $("btnConnect").addEventListener("click", (ev) => guarded(ev.currentTarget, () => dev.connect()));
+$("btnConnectBle").addEventListener("click", (ev) => guarded(ev.currentTarget, () => dev.connectBluetooth()));
 $("btnSwitch").addEventListener("click", (ev) => guarded(ev.currentTarget, () => dev.connect()));
 
 $("f-pin").addEventListener("submit", (ev) => {
@@ -502,9 +526,109 @@ $("f-pin").addEventListener("submit", (ev) => {
 });
 
 if (!ShrikeKey.supported()) {
-  $("devHint").textContent = "This browser has no Web Serial. Open this page in Chrome or Edge on a desktop to use the board.";
-  $("btnConnect").disabled = true;
+  $("devHint").textContent = "This browser cannot talk to the board over USB or Bluetooth (for example Safari on iPhone). "
+    + "Use 'passkey or FIDO2 key' instead: plug the board in over USB-C in FIDO2 mode, or use your phone's passkey.";
 }
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 
 ui.device();
 route().then(() => (ShrikeKey.supported() ? dev.autoConnect() : null)).catch((e) => ui.msg(e.message));
+
+// ================================================== passkeys / FIDO2 ==
+$("btnPasskey").addEventListener("click", (ev) => guarded(ev.currentTarget, async () => {
+  const opts = await api("/api/webauthn/begin", {});
+  let out;
+  try {
+    out = opts.mode === "create" ? await Passkey.create(opts.publicKey) : await Passkey.get(opts.publicKey);
+  } catch (e) {
+    throw new Error(Passkey.friendlyError(e));
+  }
+  if (opts.mode === "create") {
+    const r = await api("/api/webauthn/register/finish", { ...out, name: $("keyName").value === DEVICE_NAME ? "" : $("keyName").value });
+    if (r.recoveryCodes) return showCodes(r.recoveryCodes, "account");
+    await openAccount();
+    return ui.msg("Passkey added.", "ok");
+  }
+  await api("/api/webauthn/auth/finish", out);
+  await openAccount();
+  ui.msg("Signed in with your passkey. All three factors verified.", "ok");
+}));
+
+$("btnAddPasskey").addEventListener("click", () => {
+  state.keyKinds = null;
+  openKey("add");
+  $("keyName").value = "Passkey";
+});
+
+// ======================================== Sign-In with Ethereum (EIP-4361) ==
+async function siwe(mode, useBoard) {
+  let address, chainId = 1, sign;
+  if (useBoard) {
+    await ensureBoard().catch((e) => { if (!dev.connected) throw e; });
+    if (!dev.ready) {
+      keyAfterUnlock = false;
+      $("f-pin").hidden = false;
+      $("f-pin").querySelector("input").focus();
+      throw new Error("Unlock the board first (device PIN on the right, then the button), then press this again.");
+    }
+    address = await dev.ethAddress();
+    sign = async (msg) => (await dev.ethSignMessage(msg)).signature;
+  } else {
+    if (!Wallet.available()) {
+      if (/Android|iPhone|iPad/i.test(navigator.userAgent)) { location.href = Wallet.mobileDeepLink(); return null; }
+      throw new Error("No Ethereum wallet found in this browser. Install MetaMask, Rabby or Coinbase Wallet, or use the Shrike board's wallet.");
+    }
+    try { ({ address, chainId } = await Wallet.account()); } catch (e) { throw new Error(Wallet.friendlyError(e)); }
+    sign = async (msg) => { try { return await Wallet.personalSign(msg, address); } catch (e) { throw new Error(Wallet.friendlyError(e)); } };
+  }
+  const b = await api("/api/siwe/begin", { mode, address, chainId });
+  if (useBoard) ui.pressHint(true);
+  try {
+    const signature = await sign(b.message);
+    return await api("/api/siwe/finish", { signature, name: useBoard ? DEVICE_NAME : "Wallet" });
+  } finally {
+    ui.pressHint(false);
+  }
+}
+
+async function siweLogin(useBoard) {
+  const r = await siwe("login", useBoard);
+  if (!r) return;
+  state.username = r.username;
+  rememberUser(r.username);
+  ui.show("v-totp");
+  ui.msg("Wallet verified. Now the authenticator code, then your security key.", "ok");
+}
+$("btnSiwe").addEventListener("click", (ev) => guarded(ev.currentTarget, () => siweLogin(false)));
+$("btnSiweBoard").addEventListener("click", (ev) => guarded(ev.currentTarget, () => siweLogin(true)));
+
+function renderWallets(list) {
+  const tb = $("walletRows");
+  tb.textContent = "";
+  if (!list.length) {
+    const tr = document.createElement("tr"), td = document.createElement("td");
+    td.colSpan = 4; td.className = "hint"; td.textContent = "No wallet linked yet.";
+    tr.appendChild(td); tb.appendChild(tr);
+    return;
+  }
+  for (const w of list) {
+    const tr = document.createElement("tr");
+    for (const [txt, cls] of [[w.name, ""], [`${w.address.slice(0, 8)}…${w.address.slice(-6)}`, "addr"], [ago(w.lastUsed), ""]]) {
+      const td = document.createElement("td"); td.textContent = txt; if (cls) { td.className = cls; td.title = w.address; } tr.appendChild(td);
+    }
+    const td = document.createElement("td");
+    const del = document.createElement("button"); del.className = "link danger"; del.textContent = "Unlink";
+    del.onclick = () => guarded(del, async () => {
+      if (!confirm(`Unlink ${w.address}? It will no longer replace your password.`)) return;
+      await api("/api/wallets/delete", { id: w.id });
+      await openAccount();
+    });
+    td.appendChild(del); tr.appendChild(td); tb.appendChild(tr);
+  }
+}
+$("btnLinkWallet").addEventListener("click", (ev) => guarded(ev.currentTarget, async () => {
+  if (await siwe("link", false)) { await openAccount(); ui.msg("Wallet linked.", "ok"); }
+}));
+$("btnLinkBoardWallet").addEventListener("click", (ev) => guarded(ev.currentTarget, async () => {
+  if (await siwe("link", true)) { await openAccount(); ui.msg("Board wallet linked.", "ok"); }
+}));

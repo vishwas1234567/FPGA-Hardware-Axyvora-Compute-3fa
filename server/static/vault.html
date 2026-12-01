@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ShrikeFi Vault</title>
+  <meta name="theme-color" content="#2f5bea">
+  <meta name="description" content="Authenticator codes kept on your Shrike-fi hardware key instead of your phone.">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/shrike-key.js" defer></script>
+  <script src="/otpauth.js" defer></script>
+  <script src="/vault.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">◆</span>
+    <div>
+      <h1>ShrikeFi Vault</h1>
+      <p class="sub">Authenticator codes that live on your hardware key, not your phone</p>
+    </div>
+  </div>
+  <nav class="row">
+    <a class="navlink" href="/">Sign-in app</a>
+    <div id="devPill" class="pill off">board: not connected</div>
+  </nav>
+</header>
+
+<main class="layout">
+  <section class="card main">
+    <div id="msg" class="msg" role="alert" hidden></div>
+
+    <div id="v-locked">
+      <h2>Your codes</h2>
+      <p>Secrets are encrypted on the board and never leave it. The board computes each code after you unlock it with the device PIN and the button.</p>
+      <ol class="steps">
+        <li id="vs-conn" class="cur">Connect the board (USB or Bluetooth)</li>
+        <li id="vs-unlock">Unlock it: device PIN, then press the board's button</li>
+      </ol>
+    </div>
+
+    <div id="v-codes" hidden>
+      <div class="row between">
+        <h2>Your codes</h2>
+        <input id="filter" class="search" type="search" placeholder="Search" aria-label="Search accounts">
+      </div>
+      <ul class="otp-list" id="otpList"></ul>
+      <p class="hint" id="emptyHint" hidden>No accounts yet. Add one below, or import everything from Google Authenticator.</p>
+      <div id="clockBox" class="press" hidden>
+        The board's clock is not set (no Wi-Fi time sync).<br>
+        <button id="btnSetClock">Set it from this device</button> <small>(press the board's button to confirm)</small>
+      </div>
+
+      <h3>Add accounts</h3>
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="paste" role="tab">Paste link</button>
+        <button class="tab" data-tab="scan" role="tab">Scan QR</button>
+        <button class="tab" data-tab="manual" role="tab">Enter key</button>
+      </div>
+      <form id="f-paste" class="form">
+        <label>otpauth:// link, or Google Authenticator export link
+          <textarea name="uri" rows="3" autocomplete="off" spellcheck="false" required></textarea></label>
+        <p class="hint">Google Authenticator: ⋮ → Transfer accounts → Export accounts. Scan that QR on the "Scan QR" tab to bring every account across in one go.</p>
+        <button class="primary" type="submit">Add to board</button>
+      </form>
+      <div id="f-scan" hidden>
+        <video id="cam" playsinline muted hidden></video>
+        <div class="row">
+          <button id="btnCam" type="button">Use camera</button>
+          <label class="filebtn">Choose a QR image <input id="qrFile" type="file" accept="image/*"></label>
+        </div>
+        <p class="hint" id="scanHint">Point the camera at an authenticator QR code or a Google Authenticator export QR.</p>
+      </div>
+      <form id="f-manual" class="form" hidden>
+        <label>Account <input name="label" maxlength="48" placeholder="alice@example.com" required></label>
+        <label>Issuer <input name="issuer" maxlength="32" placeholder="GitHub"></label>
+        <label>Secret key (base32) <input name="secret" autocomplete="off" spellcheck="false" required></label>
+        <div class="row">
+          <label>Digits <select name="digits"><option>6</option><option>8</option></select></label>
+          <label>Period <select name="period"><option>30</option><option>60</option></select></label>
+          <label>Algorithm <select name="algorithm"><option>SHA1</option><option>SHA256</option><option>SHA512</option></select></label>
+        </div>
+        <button class="primary" type="submit">Add to board</button>
+      </form>
+    </div>
+  </section>
+
+  <aside class="card device">
+    <h2>Shrike-fi board</h2>
+    <p id="devHint" class="hint">USB works in Chrome/Edge on a computer. Bluetooth works in Chrome on Android, Windows, macOS and Linux.</p>
+    <div class="row">
+      <button id="btnConnect">Connect over USB</button>
+      <button id="btnConnectBle">Connect over Bluetooth</button>
+    </div>
+    <dl class="kv" id="devInfo" hidden>
+      <dt>Name</dt><dd id="devName">—</dd>
+      <dt>Link</dt><dd id="devLink">—</dd>
+      <dt>State</dt><dd id="devState">locked</dd>
+    </dl>
+    <form id="f-pin" class="form" hidden>
+      <label>Device PIN <input name="pin" type="password" inputmode="numeric" pattern="\d{6}" maxlength="6" autocomplete="off" required></label>
+      <button type="submit">Unlock board</button>
+    </form>
+    <div id="pressHint" class="press" hidden>Press the button on the board<br><small>(LED blinking)</small></div>
+    <details class="log">
+      <summary>Board log</summary>
+      <pre id="log"></pre>
+    </details>
+  </aside>
+</main>
+</body>
+</html>

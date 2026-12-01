@@ -40,6 +40,7 @@
 //      CMD 0x05 SUCCESS      all 3 factors passed: clear failure counter
 //      CMD 0x06 ARM_CONFIRM  (AUTH only) wait CONFIRM_MS for a button press
 //      CMD 0x07 CONSUME      clear confirm flag / disarm
+//      CMD 0x08 TOUCH        arm a presence-only confirmation (also while IDLE)
 //
 //      STATUS[7] = 1 (alive)       STATUS[6:4] = failure count
 //      STATUS[3] = LOCKED          STATUS[2]   = button pressed now
@@ -96,7 +97,8 @@
                      CMD_PENALIZE = 8'h04,
                      CMD_SUCCESS  = 8'h05,
                      CMD_ARM      = 8'h06,
-                     CMD_CONSUME  = 8'h07;
+                     CMD_CONSUME  = 8'h07,
+                     CMD_TOUCH    = 8'h08;   // presence only (FIDO2 "user present"); unlocks nothing
 
     assign clk_en = 1'b1;     // keep on-chip oscillator running
     assign led_en = 1'b1;     // LED pin is always an output
@@ -154,6 +156,7 @@
     reg [13:0] confirm_ms    = 14'd0;
     reg        confirm_armed = 1'b0;
     reg        confirm_ok    = 1'b0;
+    reg        touch_mode    = 1'b0;   // confirmation armed by CMD_TOUCH while IDLE
     reg [7:0]  session_id    = 8'd0;
 
     wire backoff_active = (backoff_ms != 16'd0);
@@ -235,11 +238,12 @@
     wire pin_match = (cmd_arg == PIN_BCD);   // single wide compare: constant time
 
     always @(posedge clk) begin
-        // confirmation only exists inside a session
-        if (state != S_AUTH) begin
+        // confirmation exists inside a session, or as a presence-only touch while idle
+        if (state != S_AUTH && !(state == S_IDLE && touch_mode)) begin
             confirm_armed <= 1'b0;
             confirm_ok    <= 1'b0;
             confirm_ms    <= 14'd0;
+            touch_mode    <= 1'b0;
         end
 
         // timers
@@ -248,8 +252,10 @@
 
         if (tick && confirm_ms != 14'd0) begin
             confirm_ms <= confirm_ms - 14'd1;
-            if (confirm_ms == 14'd1)
+            if (confirm_ms == 14'd1) begin
                 confirm_armed <= 1'b0;           // approval window expired
+                touch_mode    <= 1'b0;
+            end
         end
 
         if (tick && timer_ms != 16'd0) begin
@@ -266,7 +272,8 @@
         end
 
         // per-action approval: fresh press while armed
-        if (state == S_AUTH && btn_press && confirm_armed && confirm_ms != 14'd0) begin
+        if ((state == S_AUTH || (state == S_IDLE && touch_mode)) &&
+            btn_press && confirm_armed && confirm_ms != 14'd0) begin
             confirm_ok    <= 1'b1;
             confirm_armed <= 1'b0;
             confirm_ms    <= 14'd0;
@@ -314,6 +321,15 @@
                     confirm_armed <= 1'b0;
                     confirm_ok    <= 1'b0;
                     confirm_ms    <= 14'd0;
+                    touch_mode    <= 1'b0;
+                end
+                CMD_TOUCH: begin                 // proves presence only; no PIN, no session
+                    if (state == S_IDLE || state == S_AUTH) begin
+                        confirm_armed <= 1'b1;
+                        confirm_ok    <= 1'b0;
+                        confirm_ms    <= CONFIRM_MS;
+                        touch_mode    <= (state == S_IDLE);
+                    end
                 end
                 CMD_LOGOUT: begin
                     if (state != S_LOCKED) begin
@@ -332,7 +348,7 @@
     reg led_r = 1'b0;
     always @(posedge clk) begin
         case (state)
-            S_IDLE:     led_r <= 1'b0;
+            S_IDLE:     led_r <= confirm_armed ? blink[6] : 1'b0;      // ~8 Hz = touch to confirm
             S_WAIT_BTN: led_r <= blink[7];                          // ~4 Hz
             S_AUTH:     led_r <= confirm_armed ? blink[6] : 1'b1;   // ~8 Hz = approve
             S_LOCKED:   led_r <= blink[9];                          // ~1 Hz

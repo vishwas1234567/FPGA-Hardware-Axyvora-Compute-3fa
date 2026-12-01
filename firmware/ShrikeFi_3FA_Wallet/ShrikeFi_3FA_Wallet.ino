@@ -62,9 +62,21 @@ static const char* BITSTREAM = "/FPGA_bitstream_MCU.bin";
 // SHA-256 of FPGA_bitstream_MCU.bin (64 hex). Boot prints it; paste it here.
 static const char* BITSTREAM_SHA256 = SHRIKE_BITSTREAM_SHA256;
 
-#define FW_VERSION            "2.2"
+#define FW_VERSION            "2.3"
 #define DEVICE_NAME           SHRIKE_DEVICE_NAME     // key name shown on the web page (no spaces)
 #define POLL_MS               20      // FPGA status poll; 20 ms = instant button response
+
+// Links to the browser / phone. Bluetooth LE: Web Bluetooth on Android + desktop Chrome.
+// FIDO2 over USB: the board becomes a standard security key (passkey) for any site and
+// any OS incl. iPhone/iPad over USB-C. It needs the ESP32-S3's NATIVE USB pins (GPIO19/20)
+// wired to a USB connector and Tools > USB Mode = "USB-OTG (TinyUSB)".
+#ifndef SHRIKE_BLE
+#define SHRIKE_BLE            1
+#endif
+#ifndef SHRIKE_FIDO_USB
+#define SHRIKE_FIDO_USB       0
+#endif
+#define VAULT_SLOTS           32      // authenticator accounts stored on the board
 #define PBKDF2_ITERS          30000   // ~1 s on ESP32-S3
 #define FREE_FAILS            3       // failures before the persistent back-off starts
 #define WIPE_AFTER_FAILS      0       // 0 = never; e.g. 20 = erase everything after 20 failures
@@ -93,6 +105,41 @@ static const char* BITSTREAM_SHA256 = SHRIKE_BITSTREAM_SHA256;
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/bignum.h"
 #include "mbedtls/platform_util.h"
+#include "keccak.h"
+#include "ctap_core.h"
+#include "shrike_types.h"      // types used in function signatures (Arduino prototype pitfall)
+
+// ---- output: everything goes to USB serial; protocol lines also go over Bluetooth ----
+enum CmdSource : uint8_t { SRC_USB = 0, SRC_BLE = 1 };
+CmdSource cmdSource = SRC_USB;          // where the command being handled came from
+bool bleLinkUp();                       // ble_link.ino
+void bleSendLine(const char* s, size_t n);
+
+class TeeOut : public Print {
+ public:
+  size_t write(uint8_t c) override {
+    Serial.write(c);
+    if (n < sizeof(line) - 1) line[n++] = (char)c;
+    if (c == '\n') flushLine();
+    return 1;
+  }
+  size_t write(const uint8_t* b, size_t len) override {
+    for (size_t i = 0; i < len; i++) write(b[i]);
+    return len;
+  }
+ private:
+  // Bluetooth gets: async events (SK EVT ...) always, and everything printed while
+  // handling a command that came in over Bluetooth. Replies to USB commands (which
+  // can include secrets, e.g. 'backup') never leave over the radio.
+  void flushLine() {
+    bool evt = n >= 6 && memcmp(line, "SK EVT", 6) == 0;
+    if (bleLinkUp() && (evt || cmdSource == SRC_BLE)) bleSendLine(line, n);
+    n = 0;
+  }
+  char line[4608];                      // longest reply: "otp list" with 32 accounts
+  size_t n = 0;
+};
+TeeOut Out;
 #if USE_EFUSE_HMAC
 #include "esp_hmac.h"
 #endif
@@ -113,6 +160,7 @@ static const char* BITSTREAM_SHA256 = SHRIKE_BITSTREAM_SHA256;
 #define CMD_SUCCESS  0x05
 #define CMD_ARM      0x06
 #define CMD_CONSUME  0x07
+#define CMD_TOUCH    0x08   // presence-only confirmation (FIDO2 "user present"), no PIN needed
 
 #define ST_ALIVE   0x80
 #define ST_LOCKED  0x08
@@ -164,7 +212,7 @@ mbedtls_ecp_group grpR;    // secp256r1 / P-256 (security key)
 mbedtls_mpi       privD;
 mbedtls_ecp_point pubQ;
 
-char   lineBuf[200];
+char   lineBuf[2048];                // = sk_protocol.LINE_MAX; sk auth is 202 chars, eth sign up to ~1.9 kB
 size_t lineLen = 0;
 bool   lineOverflow = false;
 
@@ -179,17 +227,17 @@ static void radioOn()  { WiFi.mode(WIFI_STA); delay(50); }
 static void radioOff() { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
 
 [[noreturn]] static void halt(const char* msg) {
-  Serial.println(msg);
+  Out.println(msg);
   while (true) delay(1000);
 }
 
 static void printHex(const char* label, const uint8_t* b, size_t n) {
-  if (label) Serial.print(label);
-  for (size_t i = 0; i < n; i++) Serial.printf("%02x", b[i]);
-  Serial.println();
+  if (label) Out.print(label);
+  for (size_t i = 0; i < n; i++) Out.printf("%02x", b[i]);
+  Out.println();
 }
 static void hexOut(const uint8_t* b, size_t n) {
-  for (size_t i = 0; i < n; i++) Serial.printf("%02x", b[i]);
+  for (size_t i = 0; i < n; i++) Out.printf("%02x", b[i]);
 }
 
 static int hexNib(char c) {
@@ -229,7 +277,7 @@ static bool parse6(const char* s, char out[7]) {
   return true;
 }
 
-static void skErr(const char* reason) { Serial.printf("SK ERR %s\n", reason); }
+static void skErr(const char* reason) { Out.printf("SK ERR %s\n", reason); }
 
 // ========================================================= SHA-256 / HMAC ==
 static void sha256(const uint8_t* const* parts, const size_t* lens, int n, uint8_t out[32]) {
@@ -249,9 +297,8 @@ static void hmac256(const uint8_t* key, size_t klen, const uint8_t* const* parts
 }
 
 // =============================================================== FPGA link ==
-struct FpgaResp { bool ok; uint8_t status, info, sid; uint16_t timerMs; };
 
-FpgaResp fpgaXfer(uint8_t cmd, uint32_t arg24 = 0) {
+FpgaResp fpgaXfer(uint8_t cmd, uint32_t arg24) {
   uint8_t tx[6] = { cmd, (uint8_t)(arg24 >> 16), (uint8_t)(arg24 >> 8), (uint8_t)arg24, 0, 0 };
   tx[4] = 0xA5 ^ tx[0] ^ tx[1] ^ tx[2] ^ tx[3];
   uint8_t rx[6];
@@ -307,7 +354,7 @@ uint32_t penaltyLeftMs() {
 }
 
 void factoryWipe(const char* why) {
-  Serial.printf("!!! %s - erasing wallet, security-key master, TOTP secret and counters\n", why);
+  Out.printf("!!! %s - erasing wallet, security-key master, TOTP secret and counters\n", why);
   fpgaXfer(CMD_LOGOUT);
   prefs.clear();
   delay(200);
@@ -328,8 +375,8 @@ void endSession(const char* msg) {
   pinPending = devAuth = sessionOk = skLoaded = false;
   if (keyLoaded) { mbedtls_mpi_free(&privD); mbedtls_mpi_init(&privD); keyLoaded = false; }
   digitalWrite(PIN_MCU_LED, LOW);
-  if (msg) Serial.println(msg);
-  if (wasDev) Serial.println("SK EVT locked");
+  if (msg) Out.println(msg);
+  if (wasDev) Out.println("SK EVT locked");
 }
 
 void logout(const char* msg) {
@@ -340,14 +387,15 @@ void logout(const char* msg) {
 
 // called once when the FPGA reports the button press for our PIN
 static bool skEnsureMaster();
+void bleBegin(); void blePoll(); void fidoBegin(); void fidoPoll();
 void onDeviceAuth(const FpgaResp& r) {
   devAuth = true;
   devSid  = r.sid;
   prefs.putUInt("fails", 0);               // PIN + presence proven
   fpgaXfer(CMD_SUCCESS);
-  Serial.printf("Button OK - board unlocked for %u s. Security key ready.\n", r.timerMs / 1000);
-  if (enrolled) Serial.println("For the wallet also enter:  totp <6 digits>");
-  Serial.println("SK EVT ready");
+  Out.printf("Button OK - board unlocked for %u s. Security key ready.\n", r.timerMs / 1000);
+  if (enrolled) Out.println("For the wallet also enter:  totp <6 digits>");
+  Out.println("SK EVT ready");
   digitalWrite(PIN_MCU_LED, HIGH);
   // decrypt the key master now (PBKDF2 ~1 s) so register/sign-in answer instantly
   if (prefs.isKey("skm")) skEnsureMaster();
@@ -395,11 +443,11 @@ String base32(const uint8_t* d, size_t n) {
 
 void showTotpSecret() {
   String b = base32(totpKey, sizeof(totpKey));
-  Serial.println("\n=== WALLET TOTP ENROLMENT (only needed for the wallet) ===");
-  Serial.print("secret: "); Serial.println(b);
-  Serial.print("otpauth://totp/ShrikeFi:wallet?secret="); Serial.print(b);
-  Serial.println("&issuer=ShrikeFi&algorithm=SHA1&digits=6&period=30");
-  Serial.println("Then:  enroll <6-digit code from the app>\n");
+  Out.println("\n=== WALLET TOTP ENROLMENT (only needed for the wallet) ===");
+  Out.print("secret: "); Out.println(b);
+  Out.print("otpauth://totp/ShrikeFi:wallet?secret="); Out.print(b);
+  Out.println("&issuer=ShrikeFi&algorithm=SHA1&digits=6&period=30");
+  Out.println("Then:  enroll <6-digit code from the app>\n");
 }
 
 void totpInit() {
@@ -450,7 +498,7 @@ static bool deriveKek(const char* pin, const uint8_t salt[16], uint8_t kek[32]) 
   memcpy(msg, salt, 16); memcpy(msg + 16, pin, 6);
   bool ok = esp_hmac_calculate(EFUSE_HMAC_KEY_ID, msg, sizeof(msg), pw) == ESP_OK;
   wipe(msg, sizeof(msg));
-  if (!ok) { Serial.println("! eFuse HMAC failed (key not burned?)"); return false; }
+  if (!ok) { Out.println("! eFuse HMAC failed (key not burned?)"); return false; }
   ok = pbkdf2(pw, 32, salt, 16, PBKDF2_ITERS, kek);
   wipe(pw, sizeof(pw));
   return ok;
@@ -519,8 +567,8 @@ bool pubFromPriv(mbedtls_ecp_group* g, const mbedtls_mpi* d, mbedtls_ecp_point* 
 
 bool unsealKey(const char* pin) {
   uint8_t pub[65], d[32], chk[65];
-  if (prefs.getBytes("pub", pub, 65) != 65) { Serial.println("! wallet record corrupt"); return false; }
-  Serial.println("* decrypting wallet key...");
+  if (prefs.getBytes("pub", pub, 65) != 65) { Out.println("! wallet record corrupt"); return false; }
+  Out.println("* decrypting wallet key...");
   bool ok = unsealBlob("wkey", pin, d, pub, 65);
   if (ok) {
     mbedtls_mpi_free(&privD); mbedtls_mpi_init(&privD);
@@ -543,10 +591,10 @@ bool sealKey(const char* pin, const uint8_t d[32]) {
             pubFromPriv(&grp, &tmp, &Q, pub);
   mbedtls_mpi_free(&tmp);
   mbedtls_ecp_point_free(&Q);
-  if (!ok) { Serial.println("! invalid private key"); return false; }
-  Serial.println("* encrypting wallet key...");
+  if (!ok) { Out.println("! invalid private key"); return false; }
+  Out.println("* encrypting wallet key...");
   ok = prefs.putBytes("pub", pub, 65) == 65 && sealBlob("wkey", pin, d, pub, 65);
-  if (!ok) { Serial.println("! could not store wallet key"); return false; }
+  if (!ok) { Out.println("! could not store wallet key"); return false; }
   prefs.remove("priv");                       // drop any v1 plaintext key
   return unsealKey(pin);
 }
@@ -554,7 +602,7 @@ bool sealKey(const char* pin, const uint8_t d[32]) {
 bool migrateLegacyKey(const char* pin) {
   uint8_t d[32];
   if (prefs.getBytes("priv", d, 32) != 32) return false;
-  Serial.println("* found v1 plaintext key - encrypting it with your PIN");
+  Out.println("* found v1 plaintext key - encrypting it with your PIN");
   bool ok = sealKey(pin, d);
   wipe(d, sizeof(d));
   return ok;
@@ -565,23 +613,23 @@ bool buttonConfirm(const char* what) {
   fpgaXfer(CMD_CONSUME);
   FpgaResp r = fpgaCommand(CMD_ARM);
   if (!devLive(r) || !(r.info & INF_ARMED)) {
-    Serial.println("! could not arm approval (session ended?)");
+    Out.println("! could not arm approval (session ended?)");
     return false;
   }
-  Serial.printf(">>> APPROVE: %s\n>>> press the FPGA button within %d s "
+  Out.printf(">>> APPROVE: %s\n>>> press the FPGA button within %d s "
                 "(LED fast blink). Send any line to cancel.\n", what, CONFIRM_TIMEOUT_MS / 1000);
   uint32_t t0 = millis();
   bool approved = false;
   while (millis() - t0 < CONFIRM_TIMEOUT_MS + 500) {
     if (Serial.available()) {
       while (Serial.available()) Serial.read();
-      Serial.println("* cancelled");
+      Out.println("* cancelled");
       break;
     }
     r = fpgaStatus();
-    if (!devLive(r)) { Serial.println("! session ended"); break; }
+    if (!devLive(r)) { Out.println("! session ended"); break; }
     if (r.info & INF_CONFIRM) { approved = true; break; }
-    if (!(r.info & INF_ARMED)) { Serial.println("! approval timed out"); break; }
+    if (!(r.info & INF_ARMED)) { Out.println("! approval timed out"); break; }
     delay(20);
   }
   r = fpgaCommand(CMD_CONSUME);
@@ -700,12 +748,12 @@ static void matchCode(const uint8_t rp[32], const uint8_t cdh[32], char out[7]) 
 static bool skEnsureMaster() {
   if (skLoaded) return true;
   if (prefs.isKey("skm")) {
-    Serial.println("* decrypting security-key master...");
+    Out.println("* decrypting security-key master...");
     skLoaded = unsealBlob("skm", pendingPin, skMaster, nullptr, 0);
-    if (!skLoaded) Serial.println("! master did not decrypt with this PIN (bitstream PIN changed?)");
+    if (!skLoaded) Out.println("! master did not decrypt with this PIN (bitstream PIN changed?)");
     return skLoaded;
   }
-  Serial.println("* first use: creating security-key master secret");
+  Out.println("* first use: creating security-key master secret");
   radioOn();
   esp_fill_random(skMaster, 32);
   radioOff();
@@ -723,16 +771,16 @@ static bool skEnsureMaster() {
 void skInfo() {
   uint8_t attpub[65], did[32];
   bool have = prefs.getBytes("skatt", attpub, 65) == 65;
-  Serial.printf("SK OK info fw=%s name=%s device=", FW_VERSION, DEVICE_NAME);
+  Out.printf("SK OK info fw=%s name=%s device=", FW_VERSION, DEVICE_NAME);
   if (have) {
     const uint8_t* p[1] = { attpub }; size_t l[1] = { 65 };
     sha256(p, l, 1, did);
     hexOut(did, 16);
-    Serial.print(" attpub="); hexOut(attpub, 65);
+    Out.print(" attpub="); hexOut(attpub, 65);
   } else {
-    Serial.print("none attpub=none");
+    Out.print("none attpub=none");
   }
-  Serial.printf(" counter=%lu ready=%d boot=%s\n", (unsigned long)prefs.getUInt("skctr", 0),
+  Out.printf(" counter=%lu ready=%d boot=%s\n", (unsigned long)prefs.getUInt("skctr", 0),
                 devLive(fpgaStatus()) ? 1 : 0, bootTag);
 }
 
@@ -746,7 +794,7 @@ void skRegister(char* args) {
   if (!skEnsureMaster()) return skErr("master-unavailable");
 
   char code[7]; matchCode(rp, cdh, code);
-  Serial.printf("SK EVT approve code=%s\n", code);
+  Out.printf("SK EVT approve code=%s\n", code);
   char what[80];
   snprintf(what, sizeof(what), "REGISTER security key - match code %.3s %.3s", code, code + 3);
   if (!buttonConfirm(what)) return skErr("not-approved");
@@ -770,12 +818,12 @@ void skRegister(char* args) {
   mbedtls_mpi_free(&d); mbedtls_mpi_free(&a); mbedtls_ecp_point_free(&Q);
   if (!ok) return skErr("crypto-failed");
 
-  Serial.print("SK OK reg cred="); hexOut(cred, 32);
-  Serial.print(" pub=");    hexOut(pub, 65);
-  Serial.print(" attpub="); hexOut(attpub, 65);
-  Serial.print(" attsig="); hexOut(attsig, 64);
-  Serial.print(" sig=");    hexOut(sig, 64);
-  Serial.printf(" code=%s\n", code);
+  Out.print("SK OK reg cred="); hexOut(cred, 32);
+  Out.print(" pub=");    hexOut(pub, 65);
+  Out.print(" attpub="); hexOut(attpub, 65);
+  Out.print(" attsig="); hexOut(attsig, 64);
+  Out.print(" sig=");    hexOut(sig, 64);
+  Out.printf(" code=%s\n", code);
 }
 
 // sk auth <rpIdHash> <clientDataHash> <credId>
@@ -795,7 +843,7 @@ void skAuth(char* args) {
   if (diff) return skErr("unknown-credential");
 
   char code[7]; matchCode(rp, cdh, code);
-  Serial.printf("SK EVT approve code=%s\n", code);
+  Out.printf("SK EVT approve code=%s\n", code);
   char what[80];
   snprintf(what, sizeof(what), "SIGN IN - match code %.3s %.3s", code, code + 3);
   if (!buttonConfirm(what)) return skErr("not-approved");
@@ -822,11 +870,11 @@ void skAuth(char* args) {
   if (!ok) return skErr("crypto-failed");
 
   char bid[9]; bootIdOf(bootPub, bid);
-  Serial.printf("* signed in; this power-on's key for the site: %s\n", bid);
-  Serial.print("SK OK auth cred="); hexOut(cred, 32);
-  Serial.printf(" counter=%lu bootpub=", (unsigned long)ctr); hexOut(bootPub, 65);
-  Serial.print(" sig="); hexOut(sig, 64);
-  Serial.printf(" code=%s\n", code);
+  Out.printf("* signed in; this power-on's key for the site: %s\n", bid);
+  Out.print("SK OK auth cred="); hexOut(cred, 32);
+  Out.printf(" counter=%lu bootpub=", (unsigned long)ctr); hexOut(bootPub, 65);
+  Out.print(" sig="); hexOut(sig, 64);
+  Out.printf(" code=%s\n", code);
 }
 
 // sk ping <rpIdHash> <nonce>: presence proof with this power-on's boot key.
@@ -845,8 +893,8 @@ void skPing(char* args) {
   mbedtls_mpi_free(&d);
   if (!ok) return skErr("crypto-failed");
   char bid[9]; bootIdOf(pub, bid);
-  Serial.printf("SK OK ping boot=%s sig=", bid); hexOut(sig, 64);
-  Serial.println();
+  Out.printf("SK OK ping boot=%s sig=", bid); hexOut(sig, 64);
+  Out.println();
 }
 
 void cmdSk(char* args) {
@@ -862,20 +910,20 @@ void cmdSk(char* args) {
   else if (!strcmp(sub, "sync")) {                    // host re-aligns replies after a timeout
     char n[17] = {0};
     for (int i = 0; i < 16 && isalnum((unsigned char)rest[i]); i++) n[i] = rest[i];
-    Serial.printf("SK OK sync n=%s\n", n);
+    Out.printf("SK OK sync n=%s\n", n);
   }
   else skErr("unknown-command");
 }
 
 // ================================================================ commands ==
 bool requireSession() {
-  if (!sessionLive(fpgaStatus())) { Serial.println("! wallet locked - pin, button, then totp"); return false; }
+  if (!sessionLive(fpgaStatus())) { Out.println("! wallet locked - pin, button, then totp"); return false; }
   return true;
 }
 
 bool requireKey() {
   if (!requireSession()) return false;
-  if (!keyLoaded) { Serial.println("! no wallet loaded - use create or restore"); return false; }
+  if (!keyLoaded) { Out.println("! no wallet loaded - use create or restore"); return false; }
   return true;
 }
 
@@ -885,7 +933,7 @@ void cmdPub() {
     size_t len = 0;
     mbedtls_ecp_point_write_binary(&grp, &pubQ, MBEDTLS_ECP_PF_UNCOMPRESSED, &len, pub, 65);
   } else if (prefs.getBytes("pub", pub, 65) != 65) {
-    Serial.println(walletExists() ? "* v1 wallet: log in once to encrypt it and show the key"
+    Out.println(walletExists() ? "* v1 wallet: log in once to encrypt it and show the key"
                                   : "* no wallet yet (optional): log in with totp, then create");
     return;
   }
@@ -895,25 +943,25 @@ void cmdPub() {
 }
 
 void cmdEnroll(const char* arg) {
-  if (enrolled) { Serial.println("* already enrolled"); return; }
+  if (enrolled) { Out.println("* already enrolled"); return; }
   char code[7];
-  if (!parse6(arg, code)) { Serial.println("! enroll <6 digits>"); return; }
-  if (!timeValid()) { Serial.println("! clock not synced - set Wi-Fi and reboot"); return; }
+  if (!parse6(arg, code)) { Out.println("! enroll <6 digits>"); return; }
+  if (!timeValid()) { Out.println("! clock not synced - set Wi-Fi and reboot"); return; }
   uint64_t step;
-  if (!totpMatch((uint32_t)atol(code), step)) { Serial.println("! code does not match - check the app / clock"); return; }
+  if (!totpMatch((uint32_t)atol(code), step)) { Out.println("! code does not match - check the app / clock"); return; }
   prefs.putULong64("tstep", step);
   prefs.putBool("enrolled", true);
   enrolled = true;
-  Serial.println("* wallet TOTP enrolled. The secret will never be shown again.");
+  Out.println("* wallet TOTP enrolled. The secret will never be shown again.");
 }
 
 void cmdPin(const char* arg) {
   char pin[7];
-  if (!parse6(arg, pin)) { Serial.println("! PIN must be 6 digits"); return skErr("bad-pin-format"); }
+  if (!parse6(arg, pin)) { Out.println("! PIN must be 6 digits"); return skErr("bad-pin-format"); }
   uint32_t left = penaltyLeftMs();
   if (left) {
     wipe(pin, sizeof(pin));
-    Serial.printf("! too many failures - wait %lu s (rebooting restarts the wait)\n", (unsigned long)(left / 1000) + 1);
+    Out.printf("! too many failures - wait %lu s (rebooting restarts the wait)\n", (unsigned long)(left / 1000) + 1);
     return skErr("back-off-active");
   }
   FpgaResp r = fpgaStatus();
@@ -936,11 +984,11 @@ void cmdPin(const char* arg) {
     memcpy(pendingPin, pin, sizeof(pendingPin));
     pinPending = true;
     pinSid     = r.sid;
-    Serial.printf("PIN OK. Press the FPGA button within %u s (LED blinking)\n", r.timerMs / 1000);
-    Serial.println("SK OK pin");
+    Out.printf("PIN OK. Press the FPGA button within %u s (LED blinking)\n", r.timerMs / 1000);
+    Out.println("SK OK pin");
   } else {
     armPenalty();
-    Serial.printf("! wrong PIN (FPGA failures %u/5, stored %lu)\n",
+    Out.printf("! wrong PIN (FPGA failures %u/5, stored %lu)\n",
                   r.ok ? (r.status >> 4) & 7 : 0, (unsigned long)pinFails());
     skErr(r.ok && (r.status & ST_LOCKED) ? "wrong-pin-fpga-now-locked" : "wrong-pin");
     checkWipe();
@@ -949,13 +997,13 @@ void cmdPin(const char* arg) {
 }
 
 void cmdTotp(const char* arg) {
-  if (!enrolled) { Serial.println("! wallet TOTP not enrolled (see enroll)"); return; }
+  if (!enrolled) { Out.println("! wallet TOTP not enrolled (see enroll)"); return; }
   FpgaResp r = fpgaStatus();
-  if (sessionOk) { Serial.println("* already unlocked"); return; }
-  if (!devLive(r)) { Serial.println("! do pin + button first"); return; }
+  if (sessionOk) { Out.println("* already unlocked"); return; }
+  if (!devLive(r)) { Out.println("! do pin + button first"); return; }
   char code[7];
-  if (!parse6(arg, code)) { Serial.println("! TOTP is 6 digits"); return; }
-  if (!timeValid()) { Serial.println("! clock not synced - no attempt counted"); return; }
+  if (!parse6(arg, code)) { Out.println("! TOTP is 6 digits"); return; }
+  if (!timeValid()) { Out.println("! clock not synced - no attempt counted"); return; }
 
   uint32_t f = totpFails();
   prefs.putUInt("tfails", f + 1);               // counted BEFORE the check
@@ -976,7 +1024,7 @@ void cmdTotp(const char* arg) {
   penaltyUntil = 0;
   if (!devLive(fpgaStatus())) { endSession("! session expired during login"); return; }
   sessionOk = true;
-  Serial.printf("ALL 3 FACTORS OK - wallet session open for %u s\n", fpgaStatus().timerMs / 1000);
+  Out.printf("ALL 3 FACTORS OK - wallet session open for %u s\n", fpgaStatus().timerMs / 1000);
 
   if (prefs.isKey("wkey")) {
     if (!unsealKey(pendingPin)) {
@@ -987,16 +1035,16 @@ void cmdTotp(const char* arg) {
   } else if (prefs.isKey("priv")) {
     if (!migrateLegacyKey(pendingPin)) { logout("! migration failed"); return; }
   } else {
-    Serial.println("* no wallet yet. Type  create  or  restore <64 hex>");
+    Out.println("* no wallet yet. Type  create  or  restore <64 hex>");
     return;
   }
-  Serial.println("* wallet unlocked");
+  Out.println("* wallet unlocked");
   cmdPub();
 }
 
 void cmdCreate() {
   if (!requireSession()) return;
-  if (walletExists()) { Serial.println("! a wallet already exists (wipe first)"); return; }
+  if (walletExists()) { Out.println("! a wallet already exists (wipe first)"); return; }
   if (!buttonConfirm("create a NEW wallet key")) return;
   uint8_t d[32];
   mbedtls_mpi k; mbedtls_mpi_init(&k);
@@ -1007,31 +1055,31 @@ void cmdCreate() {
   mbedtls_mpi_free(&k);
   bool ok = rc == 0 && sealKey(pendingPin, d);
   wipe(d, sizeof(d));
-  if (!ok) { Serial.println("! create failed"); return; }
-  Serial.println("* wallet created. Run  backup  NOW - there is no other copy.");
+  if (!ok) { Out.println("! create failed"); return; }
+  Out.println("* wallet created. Run  backup  NOW - there is no other copy.");
   cmdPub();
 }
 
 void cmdRestore(const char* hex) {
   if (!requireSession()) return;
-  if (walletExists()) { Serial.println("! a wallet already exists (wipe first)"); return; }
+  if (walletExists()) { Out.println("! a wallet already exists (wipe first)"); return; }
   uint8_t d[32];
-  if (!hexToBytes(hex, d, 32)) { Serial.println("! restore <64 hex private key>"); return; }
+  if (!hexToBytes(hex, d, 32)) { Out.println("! restore <64 hex private key>"); return; }
   bool ok = buttonConfirm("restore wallet from the given key") && sealKey(pendingPin, d);
   wipe(d, sizeof(d));
-  if (!ok) { Serial.println("! restore failed"); return; }
+  if (!ok) { Out.println("! restore failed"); return; }
   prefs.putBool("bkdone", true);
-  Serial.println("* wallet restored");
+  Out.println("* wallet restored");
   cmdPub();
 }
 
 void cmdSign(const char* hex) {
   if (!requireKey()) return;
   uint8_t hash[32];
-  if (!hexToBytes(hex, hash, 32)) { Serial.println("! sign <64 hex chars = 32-byte hash>"); return; }
+  if (!hexToBytes(hex, hash, 32)) { Out.println("! sign <64 hex chars = 32-byte hash>"); return; }
   char what[96];
   snprintf(what, sizeof(what), "sign hash %.16s...%.16s", hex, hex + 48);
-  if (!buttonConfirm(what)) { Serial.println("! not signed"); return; }
+  if (!buttonConfirm(what)) { Out.println("! not signed"); return; }
 
   mbedtls_mpi r, s, half;
   mbedtls_mpi_init(&r); mbedtls_mpi_init(&s); mbedtls_mpi_init(&half);
@@ -1045,10 +1093,10 @@ void cmdSign(const char* hex) {
     mbedtls_mpi_write_binary(&s, sig + 32, 32);
     int v = recoveryId(&r, &s, hash);
     printHex("signature r||s: ", sig, 64);
-    if (v >= 0) Serial.printf("recovery id: %d   (Ethereum legacy v = %d)\n", v, 27 + v);
-    else        Serial.println("recovery id: unknown");
+    if (v >= 0) Out.printf("recovery id: %d   (Ethereum legacy v = %d)\n", v, 27 + v);
+    else        Out.println("recovery id: unknown");
   } else {
-    Serial.printf("! sign failed (%d)\n", rc);
+    Out.printf("! sign failed (%d)\n", rc);
   }
   mbedtls_mpi_free(&r); mbedtls_mpi_free(&s); mbedtls_mpi_free(&half);
 }
@@ -1056,26 +1104,26 @@ void cmdSign(const char* hex) {
 void cmdBackup() {
   if (!requireKey()) return;
   if (!ALLOW_REPEAT_BACKUP && prefs.getBool("bkdone", false)) {
-    Serial.println("! backup was already shown once (set ALLOW_REPEAT_BACKUP to allow again)");
+    Out.println("! backup was already shown once (set ALLOW_REPEAT_BACKUP to allow again)");
     return;
   }
   if (!buttonConfirm("REVEAL the wallet private key on this serial port")) return;
   uint8_t d[32];
   mbedtls_mpi_write_binary(&privD, d, 32);
-  Serial.println("=== PRIVATE KEY - write it on paper, never store it digitally ===");
+  Out.println("=== PRIVATE KEY - write it on paper, never store it digitally ===");
   printHex("", d, 32);
-  Serial.println("=== clear this terminal now ===");
+  Out.println("=== clear this terminal now ===");
   wipe(d, sizeof(d));
   prefs.putBool("bkdone", true);
 }
 
 // re-encrypt every sealed secret under a new PIN
 void cmdRewrap(const char* arg) {
-  if (!devLive(fpgaStatus())) { Serial.println("! do pin + button first"); return; }
-  if (walletExists() && !keyLoaded) { Serial.println("! enter totp first so the wallet can be resealed too"); return; }
+  if (!devLive(fpgaStatus())) { Out.println("! do pin + button first"); return; }
+  if (walletExists() && !keyLoaded) { Out.println("! enter totp first so the wallet can be resealed too"); return; }
   char np[7];
-  if (!parse6(arg, np)) { Serial.println("! rewrap <new 6-digit PIN>"); return; }
-  if (memcmp(np, pendingPin, 6) == 0) { Serial.println("! that is the current PIN"); wipe(np, sizeof(np)); return; }
+  if (!parse6(arg, np)) { Out.println("! rewrap <new 6-digit PIN>"); return; }
+  if (memcmp(np, pendingPin, 6) == 0) { Out.println("! that is the current PIN"); wipe(np, sizeof(np)); return; }
   if (prefs.isKey("skm") && !skEnsureMaster()) { wipe(np, sizeof(np)); return; }
   if (!buttonConfirm("re-encrypt all secrets under a NEW PIN")) { wipe(np, sizeof(np)); return; }
   bool ok = true;
@@ -1088,10 +1136,10 @@ void cmdRewrap(const char* arg) {
   if (ok && skLoaded) ok = sealBlob("skm", np, skMaster, nullptr, 0);
   if (!ok) {
     wipe(np, sizeof(np));
-    Serial.println("! rewrap FAILED part-way. Check status; keep the old bitstream until resolved.");
+    Out.println("! rewrap FAILED part-way. Check status; keep the old bitstream until resolved.");
     return;
   }
-  Serial.printf("* secrets now sealed under the new PIN. Next:\n"
+  Out.printf("* secrets now sealed under the new PIN. Next:\n"
                 "  1. set  PIN_BCD = 24'h%s  in shrikefi_3fa_gate.v\n"
                 "  2. rebuild the bitstream, update BITSTREAM_SHA256, upload data/\n"
                 "  Until then the old PIN opens the FPGA but secrets will not decrypt.\n", np);
@@ -1114,44 +1162,46 @@ void cmdNewTotp() {
 }
 
 void cmdWipe() {
-  if (!devLive(fpgaStatus())) { Serial.println("! do pin + button first"); return; }
+  if (!devLive(fpgaStatus())) { Out.println("! do pin + button first"); return; }
   if (!buttonConfirm("ERASE wallet, ALL security keys and TOTP secret (irreversible)")) return;
   factoryWipe("wipe requested");
 }
 
 void cmdStatus() {
   FpgaResp r = fpgaStatus();
-  Serial.printf("FPGA: %s  status=0x%02X info=0x%02X sid=%u  fails=%u locked=%d wait_btn=%d "
+  Out.printf("FPGA: %s  status=0x%02X info=0x%02X sid=%u  fails=%u locked=%d wait_btn=%d "
                 "auth=%d button_now=%d backoff=%d  timer=%u ms\n",
                 r.ok ? "ok" : "BAD FRAME", r.status, r.info, r.sid,
                 (r.status >> 4) & 7, !!(r.status & ST_LOCKED), !!(r.status & ST_WAIT),
                 !!(r.status & ST_AUTH), !!(r.status & ST_BTN), !!(r.info & INF_BACKOFF), r.timerMs);
-  Serial.printf("Board: %s   Security key: %s, counter %lu   Wallet: %s (%s)\n",
+  Out.printf("Board: %s   Security key: %s, counter %lu   Wallet: %s (%s)\n",
                 devLive(r) ? "UNLOCKED" : "locked",
                 prefs.isKey("skm") ? "initialised" : "not yet used",
                 (unsigned long)prefs.getUInt("skctr", 0),
                 sessionLive(r) ? (keyLoaded ? "UNLOCKED" : "session, no key") : "locked",
                 walletExists() ? "exists" : "none");
-  Serial.printf("Wallet TOTP: %s  clock: %s (%lld)\n", enrolled ? "enrolled" : "not enrolled",
+  Out.printf("Wallet TOTP: %s  clock: %s (%lld)\n", enrolled ? "enrolled" : "not enrolled",
                 timeValid() ? "synced" : "NOT synced", (long long)time(nullptr));
-  Serial.printf("Failures: PIN %lu, TOTP %lu  back-off: %lu s  bitstream: %s  eFuse binding: %s\n",
+  Out.printf("Failures: PIN %lu, TOTP %lu  back-off: %lu s  bitstream: %s  eFuse binding: %s\n",
                 (unsigned long)pinFails(), (unsigned long)totpFails(),
                 (unsigned long)(penaltyLeftMs() / 1000), bitstreamPinned ? "hash pinned" : "NOT pinned",
                 USE_EFUSE_HMAC ? "on" : "off");
 }
 
 void cmdHelp() {
-  Serial.println(
+  Out.println(
     "Unlock:   pin <6>  -> press FPGA button   (security key ready; web page drives 'sk' commands)\n"
     "Wallet:   totp <6> | pub | sign <64 hex> | create | restore <64 hex> | backup | enroll <6>\n"
     "Admin:    rewrap <new pin> | newtotp | wipe | status | logout\n"
+    "Web3:     eth addr | eth sign <hex of a Sign-In with Ethereum message>\n"
+    "Vault:    otp list | otp code all | otp add ... | otp del <n> | otp time <unix>\n"
     "Every key registration, sign-in, signature and admin action needs a button press.");
 }
 
 // ================================================================ time sync ==
 void syncTime() {
   if (!strlen(WIFI_SSID) || !strcmp(WIFI_SSID, "YOUR_WIFI")) {
-    Serial.println("* Wi-Fi not configured - wallet TOTP disabled (security key unaffected)");
+    Out.println("* Wi-Fi not configured - wallet TOTP disabled (security key unaffected)");
     lastNtpMs = millis();
     return;
   }
@@ -1163,7 +1213,7 @@ void syncTime() {
   bool ok = sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED || timeValid();
   radioOff();
   lastNtpMs = millis();
-  Serial.printf("* clock %s\n", ok ? "synced (Wi-Fi now off)" : "NOT synced");
+  Out.printf("* clock %s\n", ok ? "synced (Wi-Fi now off)" : "NOT synced");
 }
 
 // =================================================================== serial ==
@@ -1177,7 +1227,7 @@ bool readLine() {
       lineLen = 0; lineOverflow = false;
       if (ok) return true;
       wipe(lineBuf, sizeof(lineBuf));
-      Serial.println("! line too long");
+      Out.println("! line too long");
       skErr("line-too-long");
       continue;
     }
@@ -1195,9 +1245,29 @@ static bool cmdIs(char* line, const char* cmd, char** arg) {
   return false;
 }
 
+void cmdEth(char* a);          // web3_vault.ino
+void cmdOtp(char* a);
+static bool usbOnly(char* line) {
+  // never over the radio: commands that reveal or replace keys, or sign raw hashes
+  static const char* const USB_ONLY[] = {"backup", "restore", "create", "rewrap", "newtotp",
+                                         "enroll", "wipe", "sign"};
+  for (const char* c : USB_ONLY) {
+    size_t n = strlen(c);
+    if (!strncmp(line, c, n) && (line[n] == 0 || line[n] == ' ')) return true;
+  }
+  return false;
+}
+
 void dispatch(char* line) {
   char* a;
+  if (cmdSource == SRC_BLE && usbOnly(line)) {
+    Out.println("! this command only works over USB");
+    skErr("usb-only");
+    return;
+  }
   if      (cmdIs(line, "sk", &a))      cmdSk(a);
+  else if (cmdIs(line, "eth", &a))     cmdEth(a);
+  else if (cmdIs(line, "otp", &a))     cmdOtp(a);
   else if (cmdIs(line, "pin", &a))     cmdPin(a);
   else if (cmdIs(line, "totp", &a))    cmdTotp(a);
   else if (cmdIs(line, "sign", &a))    cmdSign(a);
@@ -1212,7 +1282,7 @@ void dispatch(char* line) {
   else if (cmdIs(line, "status", &a))  cmdStatus();
   else if (cmdIs(line, "logout", &a))  logout("* logged out");
   else if (cmdIs(line, "help", &a))    cmdHelp();
-  else Serial.println("? unknown command (help)");
+  else Out.println("? unknown command (help)");
 }
 
 // ============================================================== setup/loop ==
@@ -1239,12 +1309,12 @@ void setup() {
         halt("! BITSTREAM HASH MISMATCH - refusing to run");
       bitstreamPinned = true;
     } else {
-      Serial.println("! WARNING: BITSTREAM_SHA256 not set - paste the hash above into the sketch");
+      Out.println("! WARNING: BITSTREAM_SHA256 not set - paste the hash above into the sketch");
     }
   }
   if (!fpga.begin())          halt("! Shrike init failed");
   if (!fpga.flash(BITSTREAM)) halt("! FPGA flash failed");
-  Serial.println("* FPGA configured");
+  Out.println("* FPGA configured");
   delay(50);
 
   // 2) re-use the config SPI lines as the ESP32 <-> FPGA link
@@ -1253,7 +1323,7 @@ void setup() {
   pinMode(PIN_FPGA_SS, OUTPUT);
   digitalWrite(PIN_FPGA_SS, HIGH);
   FpgaResp r = fpgaStatus();
-  Serial.printf("* FPGA link %s (status 0x%02X info 0x%02X)\n", r.ok ? "OK" : "FAILED", r.status, r.info);
+  Out.printf("* FPGA link %s (status 0x%02X info 0x%02X)\n", r.ok ? "OK" : "FAILED", r.status, r.info);
   if (!r.ok) halt("! FPGA not answering with v2 frames - check bitstream / IO planner GPIO3-6");
 
   // 3) crypto + persistent state
@@ -1276,7 +1346,7 @@ void setup() {
     uint8_t h[32]; sha256(p, l, 2, h);
     snprintf(bootTag, sizeof(bootTag), "%02x%02x%02x%02x", h[0], h[1], h[2], h[3]);
   }
-  Serial.printf("* %s - new random boot key for this power-on: %s\n", DEVICE_NAME, bootTag);
+  Out.printf("* %s - new random boot key for this power-on: %s\n", DEVICE_NAME, bootTag);
 
   // 4) clock for the wallet TOTP, then radio off
   syncTime();
@@ -1284,10 +1354,12 @@ void setup() {
   // 5) a reboot never shortens a pending back-off: it restarts it
   armPenalty();
   checkWipe();
-  if (penaltyUntil) Serial.printf("! recorded failures - back-off %lu s active\n", (unsigned long)(penaltyLeftMs() / 1000));
+  if (penaltyUntil) Out.printf("! recorded failures - back-off %lu s active\n", (unsigned long)(penaltyLeftMs() / 1000));
 
+  bleBegin();
+  fidoBegin();
   cmdHelp();
-  Serial.printf("SK EVT boot id=%s\n", bootTag);
+  Out.printf("SK EVT boot id=%s\n", bootTag);
 }
 
 void loop() {
@@ -1310,7 +1382,10 @@ void loop() {
   if (!pinPending && !devAuth && millis() - lastNtpMs > NTP_RESYNC_MS) syncTime();
 
   if (readLine()) {
+    cmdSource = SRC_USB;
     dispatch(lineBuf);
     wipe(lineBuf, sizeof(lineBuf));
   }
+  blePoll();                     // Bluetooth lines -> dispatch() with cmdSource = SRC_BLE
+  fidoPoll();                    // FIDO2 HID reports
 }

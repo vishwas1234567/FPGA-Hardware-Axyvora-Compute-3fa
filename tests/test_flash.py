@@ -62,6 +62,20 @@ class FlashTests(unittest.TestCase):
             with self.assertRaises(fs.FlashError):
                 fs.write_config("has space", "", "", "", dry=True)
 
+    def test_fido_build_switches_usb_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / "data"
+            data.mkdir()
+            (data / "FPGA_bitstream_MCU.bin").write_bytes(b"\x02" * 10)
+            fs.DATA, fs.BITSTREAM = data, data / "FPGA_bitstream_MCU.bin"
+            fs.CONFIG_H, fs.BUILD = Path(d) / "shrike_config.h", Path(d) / "build"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = fs.main(["--dry-run", "--fido", "--port", "/dev/cu.usbserial-TEST"])
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertIn("USBMode=default", out.getvalue())
+            self.assertIn("fido2-usb=on", out.getvalue())
+
     def test_dry_run_plan(self):
         with tempfile.TemporaryDirectory() as d:
             data = Path(d) / "data"
@@ -74,7 +88,7 @@ class FlashTests(unittest.TestCase):
                 rc = fs.main(["--dry-run", "--port", "/dev/cu.usbserial-TEST"])
             text = out.getvalue()
             self.assertEqual(rc, 0, text)
-            for want in ("compile --fqbn esp32:esp32:esp32s3", "mklittlefs -c", "write_flash 0x290000",
+            for want in ("compile --fqbn esp32:esp32:esp32s3:PartitionScheme=huge_app", "mklittlefs -c", "write_flash 0x310000",
                          "upload --fqbn", "/dev/cu.usbserial-TEST"):
                 self.assertIn(want, text)
 

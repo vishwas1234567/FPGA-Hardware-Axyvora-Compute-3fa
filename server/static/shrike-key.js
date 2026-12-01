@@ -21,10 +21,18 @@
  *    reconnects by itself to a port this site was already granted.
  *  - With several granted boards it uses the first one that answers. "Port busy"
  *    (another tab, the Arduino Serial Monitor) is reported clearly.
+ *  - Two links to the board: USB (Web Serial: desktop Chrome/Edge) and Bluetooth LE
+ *    (Web Bluetooth: Android Chrome, desktop Chrome/Edge). Same line protocol on both.
  * Events: state, approve {code}, press, boot {id}, line {text}, error {message}
  */
 (function (root) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const LINE_MAX = 2047;                                    // firmware lineBuf[2048]
+  const NUS = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";       // Nordic-UART-style service
+  const NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";    // page -> board (write)
+  const NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";    // board -> page (notify)
+  const BLE_CHUNK = 180;
+  const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
   function parseSk(line) {
     const parts = line.trim().split(/\s+/);
@@ -54,6 +62,12 @@
     constructor(opts = {}) {
       super();
       this.serial = opts.serial || (typeof navigator !== "undefined" ? navigator.serial : undefined);
+      this.bluetooth = opts.bluetooth || (typeof navigator !== "undefined" ? navigator.bluetooth : undefined);
+      this.ble = null;              // { device, rx, tx, onNotify, onGone }
+      this.bleDevice = null;        // remembered for reconnects
+      this.transport = null;        // "usb" | "ble"
+      this.lineBuf = "";
+      this.dec = new TextDecoder();
       this.baudRate = opts.baudRate || 115200;
       this.logFn = opts.log || (() => {});
       this.reconnectMs = opts.reconnectMs || 1500;
@@ -71,7 +85,9 @@
       }
     }
 
-    static supported() { return typeof navigator !== "undefined" && "serial" in navigator; }
+    static supportsSerial() { return typeof navigator !== "undefined" && "serial" in navigator; }
+    static supportsBluetooth() { return typeof navigator !== "undefined" && "bluetooth" in navigator; }
+    static supported() { return ShrikeKey.supportsSerial() || ShrikeKey.supportsBluetooth(); }
     get name() { return (this.info && this.info.name) || "axyvoracomputelabs"; }
 
     log(t) { try { this.logFn(t); } catch (_) { /* ignore */ } }
@@ -81,9 +97,11 @@
     // ---------------------------------------------------------------- connect --
     // reopen a board this site was already granted, without a prompt
     async autoConnect() {
-      if (!this.serial || this.connected) return this.connected;
+      if (this.connected) return true;
+      if (!this.serial && !this.bluetooth) return false;
       if (this.connecting) return this.connecting;
       this.connecting = (async () => {
+        if (!this.serial) return this.autoConnectBle();
         const ports = await this.serial.getPorts();
         for (const p of ports) {
           try {
@@ -93,9 +111,66 @@
             if (msg) { this.log(`! ${msg}`); this.emit("error", { message: msg }); }
           }
         }
-        return false;
+        return this.autoConnectBle();
       })().finally(() => { this.connecting = null; });
       return this.connecting;
+    }
+
+    async autoConnectBle() {
+      if (!this.bluetooth) return false;
+      let devices = this.bleDevice ? [this.bleDevice] : [];
+      if (!devices.length && this.bluetooth.getDevices) {
+        try { devices = await this.bluetooth.getDevices(); } catch (_) { devices = []; }
+      }
+      for (const d of devices) {
+        try { if (await this.openBle(d)) return true; } catch (e) { this.log(`! bluetooth: ${e.message}`); }
+      }
+      return false;
+    }
+
+    // user gesture: pick a board over Bluetooth LE
+    async connectBluetooth() {
+      if (!this.bluetooth) throw new Error("This browser has no Web Bluetooth. Use Chrome on Android, Windows, macOS or Linux.");
+      let device;
+      try {
+        device = await this.bluetooth.requestDevice({
+          filters: [{ services: [NUS] }, { namePrefix: "axyvora" }, { namePrefix: "Shrike" }],
+          optionalServices: [NUS],
+        });
+      } catch (e) {
+        throw new Error(e && e.name === "NotFoundError" ? "No board was selected." : (e.message || String(e)));
+      }
+      if (this.connected) await this.disconnect();
+      return this.openBle(device);
+    }
+
+    async openBle(device) {
+      this.manualClose = false;
+      const server = await device.gatt.connect();
+      const svc = await server.getPrimaryService(NUS);
+      const rx = await svc.getCharacteristic(NUS_RX);
+      const tx = await svc.getCharacteristic(NUS_TX);
+      const onNotify = (ev) => this.feed(this.dec.decode(ev.target.value, { stream: true }));
+      const onGone = () => this.onBleGone(device);
+      tx.addEventListener("characteristicvaluechanged", onNotify);
+      device.addEventListener("gattserverdisconnected", onGone);
+      await tx.startNotifications();          // the first encrypted access triggers pairing
+      this.ble = { device, rx, tx, onNotify, onGone };
+      this.bleDevice = device;
+      this.transport = "ble";
+      this.lineBuf = "";
+      this.needSync = true;
+      this.setState({ connected: true, ready: false, info: null, starting: true });
+      await this.write("\n");
+      await this.refreshInfo({ attempts: 6 }).catch(() => null);
+      return true;
+    }
+
+    async onBleGone(device) {
+      if (!this.ble || this.ble.device !== device) return;
+      this.log("! bluetooth link lost");
+      await this.teardown();
+      this.scheduleReconnect();
     }
 
     // user gesture: pick a board (or switch to another one)
@@ -119,6 +194,8 @@
       }
       this.port = port;
       this.writer = port.writable.getWriter();
+      this.transport = "usb";
+      this.lineBuf = "";
       this.needSync = true;
       this.setState({ connected: true, ready: false, info: null, starting: true });
       this.readLoop(port);
@@ -147,6 +224,14 @@
       try { if (this.writer) { this.writer.releaseLock(); } } catch (_) { /* gone */ }
       this.writer = null;
       try { if (port) await port.close(); } catch (_) { /* gone */ }
+      const ble = this.ble;
+      this.ble = null;
+      if (ble) {
+        try { ble.tx.removeEventListener("characteristicvaluechanged", ble.onNotify); } catch (_) { /* gone */ }
+        try { ble.device.removeEventListener("gattserverdisconnected", ble.onGone); } catch (_) { /* gone */ }
+        try { if (this.manualClose && ble.device.gatt.connected) ble.device.gatt.disconnect(); } catch (_) { /* gone */ }
+      }
+      this.transport = null;
       if (this.connected || this.ready) this.setState({ connected: false, ready: false, info: null, starting: false });
     }
 
@@ -160,14 +245,7 @@
           for (;;) {
             const { value, done } = await this.reader.read();
             if (done) break;
-            buf += dec.decode(value, { stream: true });
-            if (buf.length > 65536) buf = buf.slice(-4096);
-            let i;
-            while ((i = buf.indexOf("\n")) >= 0) {
-              const line = buf.slice(0, i).replace(/\r$/, "");
-              buf = buf.slice(i + 1);
-              if (line) this.onLine(line);
-            }
+            this.feed(dec.decode(value, { stream: true }));
           }
         } catch (e) {
           this.log(`! serial: ${e.message}`);
@@ -196,6 +274,17 @@
     }
 
     // ---------------------------------------------------------------- lines --
+    feed(text) {
+      this.lineBuf += text;
+      if (this.lineBuf.length > 65536) this.lineBuf = this.lineBuf.slice(-4096);
+      let i;
+      while ((i = this.lineBuf.indexOf("\n")) >= 0) {
+        const line = this.lineBuf.slice(0, i).replace(/\r$/, "");
+        this.lineBuf = this.lineBuf.slice(i + 1);
+        if (line) this.onLine(line);
+      }
+    }
+
     onLine(line) {
       this.log(line);
       this.emit("line", { text: line });
@@ -230,14 +319,24 @@
     }
 
     async write(text) {
+      const bytes = new TextEncoder().encode(text);
+      if (this.ble) {
+        for (let i = 0; i < bytes.length; i += BLE_CHUNK) {
+          const part = bytes.slice(i, i + BLE_CHUNK);
+          if (this.ble.rx.writeValueWithResponse) await this.ble.rx.writeValueWithResponse(part);
+          else await this.ble.rx.writeValue(part);
+        }
+        return;
+      }
       if (!this.writer) throw new Error("board not connected");
-      await this.writer.write(new TextEncoder().encode(text));
+      await this.writer.write(bytes);
     }
 
     // one command at a time; resolves with its SK OK <op> / SK ERR reply
     request(line, { ops = null, timeoutMs = 30000, logAs } = {}) {
       const run = async () => {
         if (!this.connected) throw new Error("board not connected");
+        if (line.length > LINE_MAX) throw new Error("command too long for the board");
         if (this.needSync) await this.resync();
         const reply = new Promise((resolve, reject) => {
           const w = { ops, resolve, reject };
@@ -323,6 +422,81 @@
       throw Object.assign(new Error(last === "unknown-credential"
         ? "This board holds none of the keys registered to this account. Use another board or a recovery code."
         : `board refused: ${last}`), { reason: last });
+    }
+
+    // ------------------------------------------------ Ethereum (Sign-In with Ethereum) --
+    async ethAddress() {
+      const r = await this.request("eth addr", { ops: ["eth"], timeoutMs: 4000 });
+      if (r.status !== "OK") throw new Error(r.reason === "no-wallet"
+        ? "this board has no wallet yet - create one with 'create' in the serial console"
+        : `board: ${r.reason}`);
+      return r.addr;
+    }
+
+    // EIP-191 personal_sign of a text message; the board hashes it itself, so it can
+    // never be tricked into signing a transaction hash. Needs unlock + a button press.
+    async ethSignMessage(text) {
+      const hex = toHex(new TextEncoder().encode(text));
+      const r = await this.request(`eth sign ${hex}`, { ops: ["eth"], timeoutMs: 40000 });
+      if (r.status !== "OK") throw new Error(`board refused: ${r.reason.replace(/-/g, " ")}`);
+      return { signature: r.sig, address: r.addr };
+    }
+
+    // ------------------------------------------------------ authenticator vault --
+    async otpList() {
+      const r = await this.request("otp list", { ops: ["otp"], timeoutMs: 8000 });
+      if (r.status !== "OK") throw new Error(`board: ${r.reason.replace(/-/g, " ")}`);
+      return ShrikeKey.parseOtpList(r.list || "");
+    }
+
+    async otpCodes() {
+      const r = await this.request("otp code all", { ops: ["otp"], timeoutMs: 8000 });
+      if (r.status !== "OK") throw Object.assign(new Error(`board: ${r.reason.replace(/-/g, " ")}`), { reason: r.reason });
+      const out = {};
+      for (const part of (r.codes || "").split(",").filter(Boolean)) {
+        const [idx, code, left] = part.split(":");
+        out[idx] = { code, left: Number(left) };
+      }
+      return { codes: out, time: Number(r.t) };
+    }
+
+    async otpAdd({ label, issuer = "", secret, digits = 6, period = 30, algorithm = "SHA1" }) {
+      const b = (s) => ShrikeKey.b64u(new TextEncoder().encode(s || "-"));
+      const line = `otp add ${b(label)} ${b(issuer)} ${secret} ${digits} ${period} ${algorithm}`;
+      const r = await this.request(line, { ops: ["otp"], timeoutMs: 40000, logAs: "otp add (secret hidden)" });
+      if (r.status !== "OK") throw new Error(`board: ${r.reason.replace(/-/g, " ")}`);
+      return Number(r.added);
+    }
+
+    async otpDelete(idx) {
+      const r = await this.request(`otp del ${idx}`, { ops: ["otp"], timeoutMs: 40000 });
+      if (r.status !== "OK") throw new Error(`board: ${r.reason.replace(/-/g, " ")}`);
+    }
+
+    async otpSetTime(unix) {
+      const r = await this.request(`otp time ${Math.floor(unix)}`, { ops: ["otp"], timeoutMs: 40000 });
+      if (r.status !== "OK") throw new Error(`board: ${r.reason.replace(/-/g, " ")}`);
+    }
+
+    static b64u(bytes) {
+      let s = "";
+      for (const b of bytes) s += String.fromCharCode(b);
+      return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    static unb64u(s) {
+      const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4));
+      return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+    }
+
+    // "0:<b64u label>:<b64u issuer>:6:30:SHA1,1:..."
+    static parseOtpList(list) {
+      return list.split(",").filter(Boolean).map((e) => {
+        const [idx, label, issuer, digits, period, algorithm] = e.split(":");
+        const l = ShrikeKey.unb64u(label), i = ShrikeKey.unb64u(issuer);
+        return { idx: Number(idx), label: l === "-" ? "" : l, issuer: i === "-" ? "" : i,
+                 digits: Number(digits), period: Number(period), algorithm };
+      });
     }
 
     async ping(rpIdHash, nonce) {

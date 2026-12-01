@@ -1,0 +1,17 @@
+{
+  "name": "ShrikeFi 3FA",
+  "short_name": "ShrikeFi",
+  "description": "Hardware-backed sign-in and authenticator codes with the Shrike-fi key (axyvoracomputelabs).",
+  "start_url": "/vault",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0f1115",
+  "theme_color": "#2f5bea",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Authenticator vault", "url": "/vault" },
+    { "name": "Sign in", "url": "/" }
+  ]
+}
