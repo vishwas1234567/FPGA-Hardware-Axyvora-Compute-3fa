@@ -47,6 +47,7 @@ STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/shrike-key.js": ("shrike-key.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/vendor/qrcode.min.js": ("vendor/qrcode.min.js", "text/javascript; charset=utf-8"),
 }
@@ -81,6 +82,11 @@ class Config:
         if not self.origin:
             self.origin = f"http://localhost:{self.port}"
         self.secure_cookie = self.origin.startswith("https://")
+        # localhost and 127.0.0.1 are the same machine: accept both, plus SHRIKE_EXTRA_ORIGINS
+        self.origins = {self.origin} | {o.strip() for o in
+                                        os.environ.get("SHRIKE_EXTRA_ORIGINS", "").split(",") if o.strip()}
+        if self.origin.startswith("http://localhost:"):
+            self.origins.add(self.origin.replace("localhost", "127.0.0.1", 1))
 
 
 class ApiError(Exception):
@@ -705,7 +711,7 @@ def make_handler(app: App):
             body = {}
             if method == "POST":
                 origin = self.headers.get("Origin")
-                if origin and origin != app.cfg.origin:
+                if origin and origin not in app.cfg.origins:
                     return self.send_json(403, {"error": "bad origin"})
                 if self.headers.get("X-Shrike") != "1" or \
                         not self.headers.get("Content-Type", "").startswith("application/json"):

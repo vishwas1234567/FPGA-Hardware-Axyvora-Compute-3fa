@@ -35,17 +35,35 @@
  * ==========================================================================*/
 
 // ================================================================ settings ==
-static const char* WIFI_SSID = "YOUR_WIFI";       // only used for NTP (wallet TOTP)
-static const char* WIFI_PASS = "YOUR_PASSWORD";
+// tools/flash_shrike.py writes shrike_config.h (name, Wi-Fi, bitstream hash) so
+// automated builds need no edits here. Without that file the defaults below apply.
+#if __has_include("shrike_config.h")
+#include "shrike_config.h"
+#endif
+#ifndef SHRIKE_WIFI_SSID
+#define SHRIKE_WIFI_SSID "YOUR_WIFI"
+#endif
+#ifndef SHRIKE_WIFI_PASS
+#define SHRIKE_WIFI_PASS "YOUR_PASSWORD"
+#endif
+#ifndef SHRIKE_BITSTREAM_SHA256
+#define SHRIKE_BITSTREAM_SHA256 ""
+#endif
+#ifndef SHRIKE_DEVICE_NAME
+#define SHRIKE_DEVICE_NAME "axyvoracomputelabs"
+#endif
+
+static const char* WIFI_SSID = SHRIKE_WIFI_SSID;  // only used for NTP (wallet TOTP)
+static const char* WIFI_PASS = SHRIKE_WIFI_PASS;
 static const char* NTP1      = "pool.ntp.org";
 static const char* NTP2      = "time.google.com";
 static const char* BITSTREAM = "/FPGA_bitstream_MCU.bin";
 
 // SHA-256 of FPGA_bitstream_MCU.bin (64 hex). Boot prints it; paste it here.
-static const char* BITSTREAM_SHA256 = "";
+static const char* BITSTREAM_SHA256 = SHRIKE_BITSTREAM_SHA256;
 
 #define FW_VERSION            "2.2"
-#define DEVICE_NAME           "axyvoracomputelabs"   // key name shown on the web page (no spaces)
+#define DEVICE_NAME           SHRIKE_DEVICE_NAME     // key name shown on the web page (no spaces)
 #define POLL_MS               20      // FPGA status poll; 20 ms = instant button response
 #define PBKDF2_ITERS          30000   // ~1 s on ESP32-S3
 #define FREE_FAILS            3       // failures before the persistent back-off starts
@@ -841,6 +859,11 @@ void cmdSk(char* args) {
   else if (!strcmp(sub, "register")) skRegister(rest);
   else if (!strcmp(sub, "auth"))     skAuth(rest);
   else if (!strcmp(sub, "ping"))     skPing(rest);
+  else if (!strcmp(sub, "sync")) {                    // host re-aligns replies after a timeout
+    char n[17] = {0};
+    for (int i = 0; i < 16 && isalnum((unsigned char)rest[i]); i++) n[i] = rest[i];
+    Serial.printf("SK OK sync n=%s\n", n);
+  }
   else skErr("unknown-command");
 }
 

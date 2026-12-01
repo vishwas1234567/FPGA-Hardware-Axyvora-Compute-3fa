@@ -6,6 +6,7 @@
   <title>ShrikeFi 3FA</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/vendor/qrcode.min.js" defer></script>
+  <script src="/shrike-key.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -144,8 +145,9 @@
   <!-- ================================================== board panel -->
   <aside class="card device">
     <h2>Shrike-fi board</h2>
-    <p id="devHint" class="hint">Works in Chrome or Edge over USB (Web Serial). Close the Arduino Serial Monitor first.</p>
+    <p id="devHint" class="hint">Works in Chrome or Edge over USB (Web Serial). Close the Arduino Serial Monitor first. Once allowed, the board reconnects by itself when plugged in.</p>
     <button id="btnConnect">Connect board</button>
+    <button id="btnSwitch" class="link" hidden>Use a different board</button>
     <dl class="kv" id="devInfo" hidden>
       <dt>Name</dt><dd id="devName">—</dd>
       <dt>Device id</dt><dd id="devId">—</dd>

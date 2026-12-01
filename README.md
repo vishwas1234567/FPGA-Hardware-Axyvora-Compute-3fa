@@ -29,7 +29,8 @@ The board is also factor 3 of a website login served by `server/app.py`:
 ```
 python3 server/app.py                         # standard library only, no pip install
 open http://localhost:8080 in Chrome or Edge  # Web Serial talks to the board over USB
-python3 -m unittest discover -s tests -v      # 20 end-to-end tests with a simulated board
+python3 -m unittest discover -s tests -v      # 27 tests: server end-to-end, many users at once, flasher
+node --test tests/shrike_key.test.mjs         # 7 tests: board driver (reconnect, resets, several boards)
 ```
 
 The board identifies itself as **axyvoracomputelabs** (`DEVICE_NAME` in the sketch). That name is the default key name when you register it, and you can rename it on the account page.
@@ -56,6 +57,23 @@ How the keys work:
 Board flow, all driven by the page: `pin` → press the button (board unlocked for 60 s) → `sk register` / `sk auth` → compare the codes → press the button again. The wallet TOTP on the board is optional and only needed for the crypto wallet commands. The protocol is specified in `server/sk_protocol.py`, and `tools/device_sim.py` is a software model of the board.
 
 For deployment beyond localhost: put the server behind HTTPS, then set `SHRIKE_ORIGIN=https://your.host` and `SHRIKE_RP_ID=your.host`. Credentials are bound to the RP id, so keep it stable.
+
+### Connecting and signing in
+
+* **Plug in, then sign in.** When the board connects, the page opens the sign-in form with your last username filled in. Sign-in goes: password, then authenticator code, then board PIN and button press. The key step starts by itself; you only compare the match codes and press the button again.
+* **Reconnects by itself.** Once Chrome has permission for the board, unplugging or replugging it, a board reset or a dropped connection reconnects with no clicks. A reset gives the board a new boot key, so a signed-in session bound to the old key ends.
+* **Several boards.** With several boards plugged in, the page uses the first one that answers. *Use a different board* switches to another. Many people can sign in at the same time, each with their own board. Another person's board cannot keep your session alive.
+* **Busy port.** If Arduino's Serial Monitor or another tab holds the board, the page tells you so instead of hanging.
+* **Late replies are dropped.** After any timeout, the page re-synchronises with the board (`sk sync`), so a late reply can never be mistaken for the next one.
+* **Both local addresses work.** `localhost` and `127.0.0.1` are both accepted. Add others with `SHRIKE_EXTRA_ORIGINS`.
+
+### Use this board as the key in your next 3FA apps
+
+Every app gets its own independent key pair from the same board, because keys are derived per RP id (site name), and apps can't link one another's keys. To add the board to a new app:
+
+1. **Browser.** Copy `server/static/shrike-key.js`. It is one file with no dependencies: `new ShrikeKey()`, `autoConnect()`, `unlock(pin)`, `register(rpIdHash, cdh)`, `authenticate(rpIdHash, cdh, credIds)` and `ping(rpIdHash, nonce)`, plus `state`/`approve`/`boot` events.
+2. **Server.** Copy `server/sk_protocol.py` and `server/p256.py` (standard library only). Follow `server/app.py` for the routes: `/api/key/begin`, `/register/finish`, `/auth/finish` and `/presence/*`.
+3. **App identity.** Give the app its own `SHRIKE_RP_ID`, for example `wallet.example.com`. The same physical board then holds a separate key for it.
 
 ## 1. Hardware
 
@@ -87,7 +105,27 @@ For deployment beyond localhost: put the server behind HTTPS, then set `SHRIKE_O
 5. Save the IO plan, then click **Generate Bitstream**.
 6. Copy **`ffpga/build/bitstream/FPGA_bitstream_MCU.bin`** (only this file works) into `firmware/ShrikeFi_3FA_Wallet/data/`.
 
-## 3. Flash the ESP32-S3 (Arduino IDE 2.x)
+## 3a. Automated flashing (one command, any number of boards)
+
+After the bitstream is in `data/` (section 2):
+
+```
+python3 tools/flash_shrike.py --install      # first time only: ESP32 core + Shrike library via arduino-cli
+python3 tools/flash_shrike.py                # build + flash the board that is plugged in, then check it
+python3 tools/flash_shrike.py --all          # flash every Shrike-fi plugged in (a set of keys)
+python3 tools/flash_shrike.py --verify-only  # just check boards that are already flashed
+```
+
+For each board, the script:
+1. writes `shrike_config.h`: the name (`--name`, default `axyvoracomputelabs`), optional Wi-Fi (`--wifi-ssid/--wifi-pass`), and the bitstream SHA-256, pinned automatically;
+2. compiles the sketch;
+3. builds the LittleFS image that holds the FPGA bitstream and writes it;
+4. uploads the firmware;
+5. resets the board and confirms `FPGA link OK`, the new boot key and `sk info`.
+
+The firmware loads the bitstream into the FPGA at every power-on, so this one step also programs the FPGA. Only synthesis (Go Configure) stays manual. `shrike_config.h` can hold your Wi-Fi password and is git-ignored.
+
+## 3. Flash the ESP32-S3 manually (Arduino IDE 2.x)
 
 1. Boards Manager URL: `https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json`. Install **esp32 by Espressif Systems**.
 2. Library Manager: install **Shrike** (by Vicharak).

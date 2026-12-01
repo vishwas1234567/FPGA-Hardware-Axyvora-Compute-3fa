@@ -24,137 +24,24 @@ async function api(path, body) {
 }
 
 // ===================================================== Shrike-fi board ==
-function parseSk(line) {
-  const parts = line.trim().split(/\s+/);
-  if (parts[0] !== "SK" || parts.length < 2) return null;
-  const out = { status: parts[1] };
-  const rest = parts.slice(2);
-  if (out.status === "ERR") { out.reason = rest.join(" "); return out; }
-  if (rest.length && !rest[0].includes("=")) out.op = rest.shift();
-  for (const kv of rest) { const i = kv.indexOf("="); out[kv.slice(0, i)] = kv.slice(i + 1); }
-  return out;
-}
+// The board driver (Web Serial, reconnects, reply matching) lives in shrike-key.js
+// so other 3FA apps can reuse it unchanged.
+const dev = new ShrikeKey({ log });
+let onApprove = null;
+let wasConnected = false;
 
-const dev = {
-  port: null, writer: null, buf: "", waiters: [], busy: Promise.resolve(),
-  connected: false, ready: false, info: null, onApprove: null,
-
-  supported() { return "serial" in navigator; },
-
-  // after a page reload, reopen a board the user already granted (no prompt)
-  async autoConnect() {
-    if (!this.supported() || this.connected) return;
-    const ports = await navigator.serial.getPorts();
-    if (ports.length === 1) {
-      try { await this.connect(ports[0]); } catch (e) { log(`! auto-connect failed: ${e.message}`); }
-    }
-  },
-
-  async connect(existing) {
-    if (!this.supported()) throw new Error("This browser has no Web Serial. Use Chrome or Edge on desktop.");
-    this.port = existing || await navigator.serial.requestPort();
-    await this.port.open({ baudRate: 115200 });
-    // keep DTR/RTS low so the ESP32 is not reset (which would re-flash the FPGA and drop the session)
-    try { await this.port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) { /* not all adapters */ }
-    this.writer = this.port.writable.getWriter();
-    this.connected = true;
-    this.readLoop();
-    this.port.addEventListener("disconnect", () => this.lost());
-    await sleep(200);
-    await this.refreshInfo();
-  },
-
-  lost() {
-    this.connected = false; this.ready = false; this.info = null;
-    for (const w of this.waiters.splice(0)) w.reject(new Error("board disconnected"));
-    ui.device();
-  },
-
-  async readLoop() {
-    const dec = new TextDecoder();
-    const reader = this.port.readable.getReader();
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        this.buf += dec.decode(value, { stream: true });
-        let i;
-        while ((i = this.buf.indexOf("\n")) >= 0) {
-          const line = this.buf.slice(0, i).replace(/\r$/, "");
-          this.buf = this.buf.slice(i + 1);
-          if (line) this.onLine(line);
-        }
-      }
-    } catch (e) {
-      log(`! read error: ${e.message}`);
-    } finally {
-      reader.releaseLock();
-      this.lost();
-    }
-  },
-
-  onLine(line) {
-    log(line);
-    const p = parseSk(line);
-    if (!p) return;
-    if (p.status === "EVT") {
-      if (p.op === "ready") { this.ready = true; ui.device(); }
-      if (p.op === "locked" || p.op === "boot") { this.ready = false; ui.device(); }
-      if (p.op === "boot") {
-        ui.msg(`The board restarted with a new random boot key (${p.id || "?"}). Sessions bound to the old one end.`);
-        if (presenceTimer) presenceTick();
-      }
-      if (p.op === "approve" && this.onApprove) this.onApprove(p.code);
-      if (p.op === "press") ui.pressHint(true);
-      return;
-    }
-    const w = this.waiters.shift();
-    if (w) w.resolve(p);
-  },
-
-  async send(line, logAs) {
-    log(`> ${logAs || line}`);
-    await this.writer.write(new TextEncoder().encode(line + "\n"));
-  },
-
-  // one request at a time; resolves with the next SK OK / SK ERR line
-  request(line, timeoutMs = 30000, logAs) {
-    const run = async () => {
-      if (!this.connected) throw new Error("board not connected");
-      const p = new Promise((resolve, reject) => {
-        const w = { resolve, reject };
-        this.waiters.push(w);
-        setTimeout(() => {
-          const i = this.waiters.indexOf(w);
-          if (i >= 0) { this.waiters.splice(i, 1); reject(new Error("board did not answer in time")); }
-        }, timeoutMs);
-      });
-      await this.send(line, logAs);
-      return p;
-    };
-    const next = this.busy.then(run, run);
-    this.busy = next.catch(() => {});
-    return next;
-  },
-
-  async refreshInfo() {
-    const r = await this.request("sk info", 5000);
-    if (r.status !== "OK") throw new Error(`board: ${r.reason}`);
-    this.info = r;
-    this.ready = r.ready === "1";
-    ui.device();
-    return r;
-  },
-
-  async unlock(pin) {
-    const r = await this.request(`pin ${pin}`, 8000, "pin ******");
-    if (r.status !== "OK") throw new Error(`board: ${r.reason.replace(/-/g, " ")}`);
-    ui.pressHint(true);
-    for (let t = 0; t < 480 && !this.ready; t++) await sleep(25);    // 12 s button window
-    ui.pressHint(false);
-    if (!this.ready) throw new Error("button was not pressed in time - unlock again");
-  },
-};
+dev.addEventListener("state", () => {
+  ui.device();
+  if (dev.connected && !wasConnected) onBoardConnected();
+  wasConnected = dev.connected;
+});
+dev.addEventListener("approve", (e) => { if (onApprove) onApprove(e.detail.code); });
+dev.addEventListener("press", () => ui.pressHint(true));
+dev.addEventListener("error", (e) => ui.msg(e.detail.message));
+dev.addEventListener("boot", (e) => {
+  ui.msg(`The board restarted with a new random boot key (${e.detail.id || "?"}). Sessions bound to the old one end.`);
+  if (presenceTimer) presenceTick();
+});
 
 function log(text) {
   const el = $("log");
@@ -165,7 +52,32 @@ function log(text) {
 
 // ================================================================ UI ==
 const DEVICE_NAME = "axyvoracomputelabs";
-let keyAfterUnlock = false;   // "Use security key" pressed while locked: continue right after PIN + button
+const USER_KEY = "shrike.lastUser";
+let keyAfterUnlock = false;
+let keyRunning = false;
+
+function rememberUser(u) { try { localStorage.setItem(USER_KEY, u); } catch (_) { /* private mode */ } }
+function lastUser() { try { return localStorage.getItem(USER_KEY) || ""; } catch (_) { return ""; } }
+
+// plugging in / connecting the board takes you straight to the right sign-in step
+function onBoardConnected() {
+  const view = VIEWS.find((v) => !$(v).hidden);
+  if (view === "v-home") {
+    document.querySelector('.tab[data-tab="login"]').click();
+    const f = $("f-login");
+    const u = lastUser();
+    if (u && !f.username.value) f.username.value = u;
+    (f.username.value ? f.password : f.username).focus();
+    ui.msg(`${dev.name} connected - sign in with your password, authenticator code and this board.`, "ok");
+  } else if (view === "v-totp" || view === "v-reg-totp") {
+    $(view).querySelector("input").focus();
+  } else if (view === "v-key") {
+    if (dev.ready) startKey();
+    else { keyAfterUnlock = true; $("f-pin").hidden = false; $("f-pin").querySelector("input").focus(); }
+  } else if (view === "v-account") {
+    openAccount().catch(() => {});
+  }
+}   // "Use security key" pressed while locked: continue right after PIN + button
 const VIEWS = ["v-home", "v-totp", "v-reg-totp", "v-key", "v-codes", "v-account"];
 const state = { stage: null, username: null, keyMode: null, codesNext: null };
 
@@ -191,7 +103,7 @@ const ui = {
   device() {
     const pill = $("devPill");
     pill.className = "pill " + (!dev.connected ? "off" : dev.ready ? "ready" : "on");
-    pill.textContent = !dev.connected ? "board: not connected" : dev.ready ? "board: unlocked" : "board: locked";
+    pill.textContent = !dev.connected ? "board: not connected" : `${dev.name}: ${dev.ready ? "unlocked" : dev.starting ? "starting…" : "locked"}`;
     $("btnConnect").hidden = dev.connected;
     $("devInfo").hidden = !dev.connected;
     $("f-pin").hidden = !dev.connected || dev.ready;
@@ -200,7 +112,8 @@ const ui = {
       $("devFw").textContent = dev.info.fw;
       $("devName").textContent = dev.info.name || DEVICE_NAME;
     }
-    $("devState").textContent = dev.ready ? "unlocked (60 s session)" : "locked";
+    $("devState").textContent = dev.ready ? "unlocked (60 s session)" : dev.starting ? "starting… (loading FPGA)" : "locked";
+    $("btnSwitch").hidden = !dev.connected;
     $("ks-conn").className = dev.connected ? "done" : "cur";
     $("ks-unlock").className = dev.ready ? "done" : dev.connected ? "cur" : "";
     $("ks-match").className = dev.ready ? "cur" : "";
@@ -248,6 +161,7 @@ $("f-login").addEventListener("submit", (ev) => {
     await api("/api/login/password", { username: d.username, password: d.password });
     ev.target.reset();
     state.username = d.username.trim().toLowerCase();
+    rememberUser(state.username);
     ui.show("v-totp");
   });
 });
@@ -322,7 +236,8 @@ function openKey(mode) {
   ui.device();
   ui.show("v-key");
   // board already unlocked: start straight away, no extra click
-  if (mode === "login" && dev.connected && dev.ready) $("btnUseKey").click();
+  if (mode === "login" && dev.connected && dev.ready) startKey();
+  else if (mode === "login" && dev.connected) { keyAfterUnlock = true; $("f-pin").querySelector("input").focus(); }
 }
 
 function showMatch(serverCode) {
@@ -330,7 +245,7 @@ function showMatch(serverCode) {
   $("codeServer").textContent = fmtCode(serverCode);
   $("codeDevice").textContent = "waiting…";
   $("matchVerdict").textContent = "";
-  dev.onApprove = (code) => {
+  onApprove = (code) => {
     $("codeDevice").textContent = fmtCode(code);
     const ok = code === serverCode;
     $("matchVerdict").textContent = ok
@@ -341,8 +256,11 @@ function showMatch(serverCode) {
   };
 }
 
+function startKey() { if (!keyRunning) $("btnUseKey").click(); }
+
 async function ensureBoard() {
   if (!dev.connected) await dev.connect();
+  if (!dev.info) await dev.refreshInfo();
   if (!dev.ready) {
     keyAfterUnlock = true;
     $("f-pin").hidden = false;
@@ -352,26 +270,27 @@ async function ensureBoard() {
 }
 
 $("btnUseKey").addEventListener("click", (ev) => guarded(ev.currentTarget, async () => {
-  await ensureBoard();
-  const ch = await api("/api/key/begin", {});
-  showMatch(ch.matchCode);
+  if (keyRunning) return;
+  keyRunning = true;
   try {
+    await ensureBoard();
+    const ch = await api("/api/key/begin", {});
+    showMatch(ch.matchCode);
     if (ch.kind === "shrike.create") await doRegister(ch);
     else await doAuth(ch);
   } finally {
-    dev.onApprove = null;
+    keyRunning = false;
+    onApprove = null;
     ui.pressHint(false);
   }
 }));
 
 async function doRegister(ch) {
-  const r = await dev.request(`sk register ${ch.rpIdHash} ${ch.clientDataHash}`, 40000);
-  if (r.status !== "OK") throw new Error(`board refused: ${r.reason}`);
+  const r = await dev.register(ch.rpIdHash, ch.clientDataHash);
   const out = await api("/api/key/register/finish", {
     cred: r.cred, pub: r.pub, attpub: r.attpub, attsig: r.attsig, sig: r.sig, code: r.code,
     name: $("keyName").value,
   });
-  await dev.refreshInfo().catch(() => {});
   if (out.recoveryCodes) {
     showCodes(out.recoveryCodes, "account");
   } else {
@@ -381,22 +300,12 @@ async function doRegister(ch) {
 }
 
 async function doAuth(ch) {
-  if (!ch.allow.length) throw new Error("no security keys on this account");
-  let last = null;
-  for (const k of ch.allow) {
-    const r = await dev.request(`sk auth ${ch.rpIdHash} ${ch.clientDataHash} ${k.credId}`, 40000);
-    if (r.status === "OK") {
-      await api("/api/key/auth/finish", {
-        cred: r.cred, counter: Number(r.counter), sig: r.sig, code: r.code, bootpub: r.bootpub,
-      });
-      return openAccount();
-    }
-    last = r.reason;
-    if (r.reason !== "unknown-credential") break;            // board owns it but refused: stop
-  }
-  throw new Error(last === "unknown-credential"
-    ? "This board holds none of the keys registered to this account. Use another board or a recovery code."
-    : `board refused: ${last}`);
+  const r = await dev.authenticate(ch.rpIdHash, ch.clientDataHash, ch.allow.map((k) => k.credId));
+  await api("/api/key/auth/finish", {
+    cred: r.cred, counter: Number(r.counter), sig: r.sig, code: r.code, bootpub: r.bootpub,
+  });
+  await openAccount();
+  ui.msg(`Signed in with ${dev.name}. All three factors verified.`, "ok");
 }
 
 $("btnRecovery").addEventListener("click", () => {
@@ -443,7 +352,8 @@ async function openAccount() {
   tb.textContent = "";
   for (const k of a.keys) {
     const tr = document.createElement("tr");
-    const cells = [k.name, null, String(k.counter), ago(k.lastUsed)];
+    const mine = dev.info && dev.info.device === k.deviceId;
+    const cells = [mine ? `${k.name} (this board)` : k.name, null, String(k.counter), ago(k.lastUsed)];
     cells.forEach((txt, i) => {
       const td = document.createElement("td");
       if (i === 1) { const c = document.createElement("code"); c.textContent = k.deviceId.slice(0, 12) + "…"; c.title = k.deviceId; td.appendChild(c); }
@@ -520,8 +430,7 @@ async function presenceTick() {
       return;
     }
     const b = await api("/api/presence/begin", {});
-    const r = await dev.request(`sk ping ${b.rpIdHash} ${b.nonce}`, 8000);
-    if (r.status !== "OK") throw new Error(`board: ${r.reason}`);
+    const r = await dev.ping(b.rpIdHash, b.nonce);
     if (r.boot !== b.bootId) {
       presenceView("warn", `This board's boot key (${r.boot}) is not the one this session is bound to (${b.bootId}).`);
     }
@@ -572,7 +481,7 @@ document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click",
 
 // ======================================================= board panel ==
 $("btnConnect").addEventListener("click", (ev) => guarded(ev.currentTarget, () => dev.connect()));
-if (dev.supported()) dev.autoConnect();
+$("btnSwitch").addEventListener("click", (ev) => guarded(ev.currentTarget, () => dev.connect()));
 
 $("f-pin").addEventListener("submit", (ev) => {
   ev.preventDefault();
@@ -580,21 +489,22 @@ $("f-pin").addEventListener("submit", (ev) => {
   const pin = input.value;
   input.value = "";
   guarded(ev.submitter, async () => {
-    if (!/^\d{6}$/.test(pin)) throw new Error("device PIN is 6 digits");
-    await dev.unlock(pin);
+    try { await dev.unlock(pin); } finally { ui.pressHint(false); }
     if (!$("v-key").hidden && (keyAfterUnlock || state.keyMode === "login")) {
       keyAfterUnlock = false;
-      $("btnUseKey").click();                       // continue the key step without another click
+      startKey();                                   // continue the key step without another click
+    } else if (!$("v-home").hidden) {
+      ui.msg("Board unlocked for 60 s - sign in now and the key step runs by itself.", "ok");
     } else {
       ui.msg("Board unlocked. Now use the security key.", "ok");
     }
   });
 });
 
-if (!dev.supported()) {
+if (!ShrikeKey.supported()) {
   $("devHint").textContent = "This browser has no Web Serial. Open this page in Chrome or Edge on a desktop to use the board.";
   $("btnConnect").disabled = true;
 }
 
 ui.device();
-route().catch((e) => ui.msg(e.message));
+route().then(() => (ShrikeKey.supported() ? dev.autoConnect() : null)).catch((e) => ui.msg(e.message));
