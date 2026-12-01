@@ -1,0 +1,12 @@
+.git
+.gitignore
+build
+firmware
+rtl
+tests
+tools
+deploy
+**/__pycache__
+**/*.pyc
+server/*.db*
+.env

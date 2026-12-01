@@ -387,5 +387,77 @@ class E2E(unittest.TestCase):
         self.assertEqual(st, 401, r)
 
 
+    # ------------------------------------------------- multiple connectivity
+    def test_many_users_and_boards_at_once(self):
+        """Several people sign in with their own boards at the same time; each
+        stays bound to its own board, and keys never cross over."""
+        users = []
+        for i in range(4):
+            dev = SimDevice()
+            _, sec, _ = self.register(f"multi{i}", dev)
+            users.append((f"multi{i}", sec, dev))
+        self.clock.tick()
+        self.app.ip_hits.clear()
+        errors, clients = [], {}
+
+        def one(name, sec, dev):
+            try:
+                c = self.client()
+                st, r = c.call("/api/login/password", {"username": name, "password": "correct horse battery"})
+                assert st == 200, r
+                st, r = c.call("/api/login/totp", {"code": srv.totp_at(sec, int(self.clock() // 30))})
+                assert st == 200, r
+                st, ch = c.call("/api/key/begin", {})
+                assert st == 200, ch
+                st, r = self.key_auth(c, ch, dev)
+                assert st == 200, r
+                for _ in range(3):
+                    st, r = self.ping(c, dev)
+                    assert st == 200, r
+                clients[name] = c
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{name}: {e}")
+
+        threads = [threading.Thread(target=one, args=u) for u in users]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        for name, c in clients.items():
+            st, a = c.call("/api/keys")
+            self.assertEqual((st, a.get("username")), (200, name), a)
+        # another user's board answering my presence check ends my session, nobody else's
+        st, r = self.ping(clients["multi0"], users[1][2])
+        self.assertNotEqual(st, 200, r)
+        self.assertEqual(clients["multi0"].call("/api/keys")[0], 403)
+        self.assertEqual(clients["multi1"].call("/api/keys")[0], 200)
+
+    def test_localhost_and_127_origins_both_work(self):
+        c = Client(self.base, "http://127.0.0.1:9999")
+        st, r = c.call("/api/login/password", {"username": "nobody-here", "password": "x" * 12})
+        self.assertNotEqual(r.get("error"), "bad origin")
+        c = Client(self.base, "http://evil.example")
+        st, r = c.call("/api/login/password", {"username": "nobody-here", "password": "x" * 12})
+        self.assertEqual((st, r.get("error")), (403, "bad origin"))
+
+
+    def test_commands_fit_firmware_line_buffer(self):
+        """Regression: 'sk auth' is 202 chars and overflowed the old 200-byte buffer."""
+        dev = SimDevice()
+        rp, cdh = skp.rp_id_hash("localhost").hex(), os.urandom(32).hex()
+        reg = skp.parse_line(dev.command(f"sk register {rp} {cdh}"))
+        line = f"sk auth {rp} {cdh} {reg['cred']}"
+        self.assertGreater(len(line), 199)
+        self.assertEqual(skp.parse_line(dev.command(line))["status"], "OK")
+        # the longest Sign-In with Ethereum message the server can produce, hex-encoded
+        import eth
+        msg = eth.siwe_message("a" * 253, "0x" + "a" * 40, "https://" + "a" * 253, 2 ** 53 - 1,
+                               "f" * 24, "2026-12-01T00:00:00Z", "2026-12-01T00:05:00Z",
+                               "x" * 120).encode()
+        self.assertLessEqual(len("eth sign " + msg.hex()), skp.LINE_MAX)
+        self.assertEqual(dev.command("x" * (skp.LINE_MAX + 1)), "SK ERR line-too-long")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,17 +12,19 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
+import eth                       # noqa: E402
 import p256                      # noqa: E402
 import sk_protocol as skp        # noqa: E402
 
 
 class SimDevice:
-    FW = "2.1-sim"
+    FW = "2.3-sim"
 
     def __init__(self, master: bytes | None = None):
         self.master = master or os.urandom(32)
         self.counter = 0
         self.unlocked = True          # PIN + button already done on the FPGA
+        self.wallet_d = int.from_bytes(hashlib.sha256(b"wallet" + self.master).digest(), "big") % (eth.N - 1) + 1
         self.reboot()
 
     def reboot(self):
@@ -103,6 +105,35 @@ class SimDevice:
         sig = p256.sign(d, skp.auth_digest(rp, self.counter, cdh, bpub))
         return (f"SK OK auth cred={cred.hex()} counter={self.counter} bootpub={bpub.hex()} "
                 f"sig={sig.hex()} code={skp.match_code(rp, cdh)}")
+
+    # ---- the firmware's serial dispatcher, including its line-length limit ----
+    def command(self, line: str, approve: bool = True) -> str:
+        if len(line) > skp.LINE_MAX:
+            return "SK ERR line-too-long"
+        t = line.split()
+        if t[:2] == ["sk", "info"]:
+            return self.info()
+        if t[:2] == ["sk", "register"] and len(t) == 4:
+            return self.register(t[2], t[3], approve)
+        if t[:2] == ["sk", "auth"] and len(t) == 5:
+            return self.auth(t[2], t[3], t[4], approve)
+        if t[:2] == ["sk", "ping"] and len(t) == 4:
+            return self.ping(t[2], t[3])
+        if t[:2] == ["eth", "addr"]:
+            return f"SK OK eth addr={eth.address_of(eth.pub_from_priv(self.wallet_d))}"
+        if t[:2] == ["eth", "sign"] and len(t) == 3:
+            if not self.unlocked:
+                return "SK ERR device-locked"
+            try:
+                msg = bytes.fromhex(t[2])
+                assert 0 < len(msg) <= 1000
+            except (ValueError, AssertionError):
+                return "SK ERR bad-args"
+            if not approve:
+                return "SK ERR not-approved"
+            sig = eth.sign(self.wallet_d, eth.personal_hash(msg))
+            return f"SK OK eth sig=0x{sig.hex()} addr={eth.address_of(eth.pub_from_priv(self.wallet_d))}"
+        return "SK ERR unknown-command"
 
     def ping(self, rp_hex: str, nonce_hex: str) -> str:
         try:

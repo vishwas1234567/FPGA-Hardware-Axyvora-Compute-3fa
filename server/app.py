@@ -19,6 +19,16 @@ Configuration (environment variables):
     SHRIKE_ORIGIN                  expected browser origin (default http://localhost:<port>)
     SHRIKE_DB                      SQLite path (default server/shrike3fa.db)
     SHRIKE_ALLOWED_DEVICES         comma list of device ids allowed to register (empty = any)
+    SHRIKE_EXTRA_ORIGINS           more allowed browser origins (comma list)
+    SHRIKE_TRUST_PROXY=1           take the client IP from X-Forwarded-For (behind Caddy/nginx)
+    SHRIKE_REQUIRE_UV=1            WebAuthn keys must also verify a PIN/biometric
+    SHRIKE_BACKUP_DIR              hourly online SQLite backups go here (keeps 48)
+    SHRIKE_SIWE_STATEMENT          text shown in the Sign-In with Ethereum message
+
+Factor 3 can be any of: the Shrike-fi board over USB serial / Bluetooth (with
+the per-power-on boot-key binding), or a WebAuthn authenticator (the board in
+FIDO2 mode, a YubiKey, or a phone/laptop passkey). Factor 1 can be the password
+or Sign-In with Ethereum (EIP-4361) with a wallet linked to the account.
 """
 import base64
 import hashlib
@@ -27,19 +37,23 @@ import json
 import os
 import re
 import secrets
+import signal
 import sqlite3
 import struct
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import eth                     # noqa: E402
 import p256                    # noqa: E402
 import sk_protocol as skp      # noqa: E402
+import webauthn as wa          # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 STATIC = HERE / "static"
@@ -47,8 +61,17 @@ STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/shrike-key.js": ("shrike-key.js", "text/javascript; charset=utf-8"),
+    "/webauthn-client.js": ("webauthn-client.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/vendor/qrcode.min.js": ("vendor/qrcode.min.js", "text/javascript; charset=utf-8"),
+    "/vault": ("vault.html", "text/html; charset=utf-8"),
+    "/vault.html": ("vault.html", "text/html; charset=utf-8"),
+    "/vault.js": ("vault.js", "text/javascript; charset=utf-8"),
+    "/otpauth.js": ("otpauth.js", "text/javascript; charset=utf-8"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
 
 CHALLENGE_TTL = 120          # s, security-key challenge lifetime
@@ -62,7 +85,7 @@ PING_TTL = 30                # s, presence nonce lifetime
 MAX_FAILS = 5                # per-account failures before lock-out
 PW_MIN = 10
 RECOVERY_COUNT = 10
-COOKIE = "shrike_sid"
+SIWE_TTL = 300               # s, Sign-In with Ethereum message lifetime
 USERNAME_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
 
 
@@ -77,10 +100,22 @@ class Config:
         self.allowed_devices = {d.strip().lower() for d in
                                 os.environ.get("SHRIKE_ALLOWED_DEVICES", "").split(",") if d.strip()}
         self.issuer = "ShrikeFi"
+        self.trust_proxy = os.environ.get("SHRIKE_TRUST_PROXY", "") == "1"
+        self.require_uv = os.environ.get("SHRIKE_REQUIRE_UV", "") == "1"
+        self.backup_dir = os.environ.get("SHRIKE_BACKUP_DIR", "")
+        self.siwe_statement = os.environ.get(
+            "SHRIKE_SIWE_STATEMENT", "Sign in to ShrikeFi 3FA. This request costs nothing and sends no transaction.")
         self.__dict__.update(overrides)
+        self.siwe_statement = re.sub(r"[\r\n]", " ", self.siwe_statement)[:120]   # must fit the board's line buffer
         if not self.origin:
             self.origin = f"http://localhost:{self.port}"
         self.secure_cookie = self.origin.startswith("https://")
+        self.cookie = "__Host-shrike_sid" if self.secure_cookie else "shrike_sid"
+        # localhost and 127.0.0.1 are the same machine: accept both, plus SHRIKE_EXTRA_ORIGINS
+        self.origins = {self.origin} | {o.strip() for o in
+                                        os.environ.get("SHRIKE_EXTRA_ORIGINS", "").split(",") if o.strip()}
+        if self.origin.startswith("http://localhost:"):
+            self.origins.add(self.origin.replace("localhost", "127.0.0.1", 1))
 
 
 class ApiError(Exception):
@@ -174,14 +209,29 @@ class Store:
         code_hash BLOB NOT NULL, used INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS audit(
         id INTEGER PRIMARY KEY, ts REAL NOT NULL, user_id INTEGER, event TEXT NOT NULL, ip TEXT);
+    CREATE TABLE IF NOT EXISTS wallets(
+        id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        address TEXT UNIQUE NOT NULL, name TEXT NOT NULL, created REAL NOT NULL, last_used REAL);
+    CREATE INDEX IF NOT EXISTS audit_user ON audit(user_id, id);
+    CREATE INDEX IF NOT EXISTS keys_user ON keys(user_id);
     """
+    MIGRATIONS = [   # (table, column, definition) added to databases made by older versions
+        ("keys", "kind", "TEXT NOT NULL DEFAULT 'shrike'"),
+        ("keys", "transports", "TEXT NOT NULL DEFAULT '[]'"),
+        ("users", "handle", "BLOB"),
+    ]
 
     def __init__(self, path: str):
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript(self.SCHEMA)
+        for table, col, ddl in self.MIGRATIONS:
+            cols = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
     def q1(self, sql, *a):
         return self.db.execute(sql, a).fetchone()
@@ -230,6 +280,10 @@ class Sessions:
     def drop(self, sid):
         self.data.pop(sid, None)
 
+    def purge(self, now):
+        for sid in [k for k in self.data if self.get(k, now) is None]:
+            self.data.pop(sid, None)
+
 
 # =============================================================== app ==
 class App:
@@ -242,6 +296,7 @@ class App:
         self.rp_hash = skp.rp_id_hash(cfg.rp_id)
         self.dummy_hash = hash_password(secrets.token_hex(16))
         self.ip_hits = {}
+        self.requests = 0
 
     # ------------------------------------------------------------ helpers
     def rate_limit(self, ip: str, limit=60, window=60):
@@ -300,10 +355,71 @@ class App:
         return c
 
     def key_rows(self, uid):
-        return [{"id": k["id"], "name": k["name"], "deviceId": k["device_id"],
+        return [{"id": k["id"], "name": k["name"], "deviceId": k["device_id"], "kind": k["kind"],
                  "credId": k["cred_id"].hex(), "counter": k["counter"],
                  "created": k["created"], "lastUsed": k["last_used"]}
                 for k in self.store.qa("SELECT * FROM keys WHERE user_id=? ORDER BY id", uid)]
+
+    def wallet_rows(self, uid):
+        return [{"id": w["id"], "address": eth.checksum(w["address"]), "name": w["name"],
+                 "created": w["created"], "lastUsed": w["last_used"]}
+                for w in self.store.qa("SELECT * FROM wallets WHERE user_id=? ORDER BY id", uid)]
+
+    def iso(self, t):
+        return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def take_wa(self, s, kind):
+        w = s.pop("wa", None)                       # single use, always consumed
+        if not w or w["kind"] != kind or self.now() > w["exp"]:
+            raise ApiError(400, "passkey request missing or expired - try again")
+        return bytes.fromhex(w["chal"])
+
+    def add_key(self, s, ctx, ip, now, *, cred, pub, dev, attpub, kind, transports, name):
+        """Store a new factor-3 credential; on first registration also creates the account."""
+        if self.store.q1("SELECT 1 FROM keys WHERE cred_id=?", cred):
+            raise ApiError(409, "credential already registered")
+        name = re.sub(r"[^\w .-]", "", str(name or ""))[:40].strip() or (
+            "axyvoracomputelabs" if kind == "shrike" else "Passkey")
+        codes = note = None
+        with self.store.db:
+            self.store.ex("BEGIN")
+            if s["stage"] == "reg_key":
+                p = s["pending"]
+                if self.store.q1("SELECT 1 FROM users WHERE username=?", p["username"]):
+                    raise ApiError(409, "username was taken meanwhile - start again", restart=True)
+                cur = self.store.ex(
+                    "INSERT INTO users(username,pw_hash,totp_secret,totp_last_step,created,handle)"
+                    " VALUES(?,?,?,?,?,?)", p["username"], p["pw_hash"],
+                    bytes.fromhex(p["secret"]), p["last_step"], now, bytes.fromhex(p["handle"]))
+                uid = cur.lastrowid
+                codes = new_recovery_codes()
+                for rc in codes:
+                    self.store.ex("INSERT INTO recovery(user_id,code_hash) VALUES(?,?)", uid, hash_recovery(rc))
+            else:
+                uid = s["uid"]
+                same = self.store.q1("SELECT name FROM keys WHERE user_id=? AND device_id=? AND kind='shrike'",
+                                     uid, dev) if kind == "shrike" else None
+                if same:
+                    note = (f"this credential lives on the same board as '{same['name']}', "
+                            f"so it is not a backup if that board is lost")
+            cur = self.store.ex(
+                "INSERT INTO keys(user_id,name,cred_id,pubkey,device_id,att_pub,counter,created,kind,transports)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)", uid, name, cred, pub, dev, attpub,
+                0, now, kind, json.dumps(transports))
+            self.store.ex("COMMIT")
+        self.store.audit(uid, f"key-registered:{kind}:{cur.lastrowid}:{dev}", ip, now)
+        if s["stage"] == "reg_key":
+            s.pop("pending", None)
+            s["uid"] = uid
+            ctx["rotate"]()
+            self.set_stage(ctx["s"], "full")
+            ctx["s"]["auth"] = "webauthn" if kind == "webauthn" else "register"
+        out = {"ok": True, "deviceId": dev, "keys": self.key_rows(uid)}
+        if codes:
+            out["recoveryCodes"] = codes
+        if note:
+            out["note"] = note
+        return 200, out, ctx["set_sid"], False
 
     def otpauth(self, username, secret):
         b32 = base64.b32encode(secret).decode().rstrip("=")
@@ -316,6 +432,13 @@ class App:
         """Returns (status, payload, sid_to_set_or_None, clear_cookie)."""
         with self.lock:
             now = self.now()
+            self.requests += 1
+            if self.requests % 256 == 0:                # housekeeping: bounded memory
+                self.sessions.purge(now)
+                self.ip_hits = {k: v for k, v in self.ip_hits.items() if v and now - v[-1] < 60}
+            if (method, path) == ("GET", "/healthz"):
+                self.store.q1("SELECT 1")
+                return 200, {"ok": True, "sessions": len(self.sessions.data)}, None, False
             s = self.sessions.get(sid, now)
             if s is None:
                 sid = None
@@ -324,8 +447,8 @@ class App:
                 if s.get("boot_pub"):
                     if now - s["presence_at"] > PRESENCE_TTL:
                         ended = "signed out: the board was unplugged, restarted or stopped answering"
-                elif now - s.get("full_at", 0) > FRESH_TTL:
-                    ended = "signed out: sessions without a board binding last 10 minutes"
+                elif s.get("auth") != "webauthn" and now - s.get("full_at", 0) > FRESH_TTL:
+                    ended = "signed out: sessions without a security-key binding last 10 minutes"
                 if ended:
                     self.store.audit(s.get("uid"), "session-ended:presence", ip, now)
                     self.sessions.drop(sid)
@@ -345,10 +468,13 @@ class App:
                 ctx["s"] = self.sessions.data[ctx["sid"]]
                 ctx["set_sid"] = ctx["sid"]
 
+            ctx["rotate"] = rotate
             route = (method, path)
             if method == "POST" and path in ("/api/register/start", "/api/login/password",
                                              "/api/login/totp", "/api/login/recovery",
-                                             "/api/register/totp", "/api/key/auth/finish"):
+                                             "/api/register/totp", "/api/key/auth/finish",
+                                             "/api/webauthn/auth/finish", "/api/siwe/begin",
+                                             "/api/siwe/finish"):
                 self.rate_limit(ip)
 
             if route == ("GET", "/api/session"):
@@ -381,7 +507,7 @@ class App:
                 s.update(created=now, last=now)
                 secret = os.urandom(20)
                 s["pending"] = {"username": username, "pw_hash": hash_password(password),
-                                "secret": secret.hex(), "tries": 0}
+                                "secret": secret.hex(), "tries": 0, "handle": os.urandom(16).hex()}
                 self.set_stage(s, "reg_totp")
                 b32, uri = self.otpauth(username, secret)
                 return 200, {"secret": b32, "uri": uri}, ctx["set_sid"], False
@@ -418,7 +544,7 @@ class App:
                 rotate()
                 s = ctx["s"]
                 s.clear()
-                s.update(created=now, last=now, uid=u["id"])
+                s.update(created=now, last=now, uid=u["id"], factor1="password")
                 self.set_stage(s, "pw")
                 self.store.audit(u["id"], "password-ok", ip, now)
                 return 200, {"next": "totp"}, ctx["set_sid"], False
@@ -434,7 +560,8 @@ class App:
                 self.store.ex("UPDATE users SET totp_last_step=? WHERE id=?", st, u["id"])
                 self.set_stage(s, "totp")
                 self.store.audit(u["id"], "totp-ok", ip, now)
-                return 200, {"next": "key"}, None, False
+                kinds = sorted({k["kind"] for k in self.key_rows(u["id"])})
+                return 200, {"next": "key", "keyKinds": kinds}, None, False
 
             # -------------------------------------------- security key
             if route == ("POST", "/api/key/begin"):
@@ -444,7 +571,7 @@ class App:
                 if s["stage"] == "totp":
                     out = self.make_challenge(s, "shrike.get")
                     out["allow"] = [{"credId": k["credId"], "name": k["name"]}
-                                    for k in self.key_rows(s["uid"])]
+                                    for k in self.key_rows(s["uid"]) if k["kind"] == "shrike"]
                 else:
                     out = self.make_challenge(s, "shrike.create")
                 return 200, out, None, False
@@ -469,48 +596,8 @@ class App:
                 dev = skp.device_id(attpub)
                 if self.cfg.allowed_devices and dev not in self.cfg.allowed_devices:
                     raise ApiError(403, f"device {dev} is not on the allowed list")
-                if self.store.q1("SELECT 1 FROM keys WHERE cred_id=?", cred):
-                    raise ApiError(409, "credential already registered")
-                name = re.sub(r"[^\w .-]", "", str(body.get("name", "")))[:40].strip() or "axyvoracomputelabs"
-                codes = None
-                note = None
-                with self.store.db:
-                    self.store.ex("BEGIN")
-                    if s["stage"] == "reg_key":
-                        p = s["pending"]
-                        if self.store.q1("SELECT 1 FROM users WHERE username=?", p["username"]):
-                            raise ApiError(409, "username was taken meanwhile - start again", restart=True)
-                        cur = self.store.ex(
-                            "INSERT INTO users(username,pw_hash,totp_secret,totp_last_step,created)"
-                            " VALUES(?,?,?,?,?)", p["username"], p["pw_hash"],
-                            bytes.fromhex(p["secret"]), p["last_step"], now)
-                        uid = cur.lastrowid
-                        codes = new_recovery_codes()
-                        for rc in codes:
-                            self.store.ex("INSERT INTO recovery(user_id,code_hash) VALUES(?,?)",
-                                          uid, hash_recovery(rc))
-                    else:
-                        uid = s["uid"]
-                        same = self.store.q1("SELECT name FROM keys WHERE user_id=? AND device_id=?", uid, dev)
-                        if same:
-                            note = (f"this credential lives on the same board as '{same['name']}', "
-                                    f"so it is not a backup if that board is lost")
-                    cur = self.store.ex(
-                        "INSERT INTO keys(user_id,name,cred_id,pubkey,device_id,att_pub,counter,created)"
-                        " VALUES(?,?,?,?,?,?,0,?)", uid, name, cred, pub, dev, attpub, now)
-                    self.store.ex("COMMIT")
-                self.store.audit(uid, f"key-registered:{cur.lastrowid}:{dev}", ip, now)
-                if s["stage"] == "reg_key":
-                    s.pop("pending", None)
-                    s["uid"] = uid
-                    rotate()
-                    self.set_stage(ctx["s"], "full")
-                out = {"ok": True, "deviceId": dev, "keys": self.key_rows(uid)}
-                if codes:
-                    out["recoveryCodes"] = codes
-                if note:
-                    out["note"] = note
-                return 200, out, ctx["set_sid"], False
+                return self.add_key(s, ctx, ip, now, cred=cred, pub=pub, dev=dev, attpub=attpub,
+                                    kind="shrike", transports=["usb", "ble"], name=body.get("name"))
 
             if route == ("POST", "/api/key/auth/finish"):
                 self.require_stage(s, "totp")
@@ -529,7 +616,8 @@ class App:
                     assert 0 < counter < 2 ** 32
                 except (TypeError, ValueError, AssertionError):
                     raise ApiError(400, "bad counter")
-                k = self.store.q1("SELECT * FROM keys WHERE cred_id=? AND user_id=?", cred, u["id"])
+                k = self.store.q1("SELECT * FROM keys WHERE cred_id=? AND user_id=? AND kind='shrike'",
+                                  cred, u["id"])
                 if not k:
                     self.fail(u, ip, "unknown-key", sid)
                     raise ApiError(401, "this security key is not registered to the account")
@@ -551,7 +639,7 @@ class App:
                 self.store.audit(u["id"], f"login-ok:key:{k['id']}:boot:{bid}", ip, now)
                 rotate()
                 self.set_stage(ctx["s"], "full")
-                ctx["s"].update(boot_pub=boot_pub.hex(), boot_id=bid, presence_at=now)
+                ctx["s"].update(boot_pub=boot_pub.hex(), boot_id=bid, presence_at=now, auth="shrike")
                 return 200, {"ok": True, "key": k["name"], "bootId": bid}, ctx["set_sid"], False
 
             # -------------------------------------------- board presence
@@ -599,7 +687,167 @@ class App:
                 self.store.audit(u["id"], "login-ok:recovery", ip, now)
                 rotate()
                 self.set_stage(ctx["s"], "full")
+                ctx["s"]["auth"] = "recovery"
                 return 200, {"ok": True, "recoveryLeft": len(rows) - 1}, ctx["set_sid"], False
+
+            # -------------------------------------------- WebAuthn (FIDO2 board, security keys, passkeys)
+            if route == ("POST", "/api/webauthn/begin"):
+                self.require_stage(s, "reg_key", "totp", "full")
+                if s["stage"] == "full":
+                    self.require_fresh(s)
+                challenge = os.urandom(32)
+                s["wa"] = {"chal": challenge.hex(), "exp": now + CHALLENGE_TTL,
+                           "kind": "get" if s["stage"] == "totp" else "create"}
+                creds = []
+                if s.get("uid"):
+                    creds = [{"type": "public-key", "id": wa.b64u(r["cred_id"]),
+                              "transports": json.loads(r["transports"] or "[]")}
+                             for r in self.store.qa("SELECT cred_id, transports FROM keys "
+                                                    "WHERE user_id=? AND kind='webauthn'", s["uid"])]
+                uv = "required" if self.cfg.require_uv else "preferred"
+                if s["stage"] == "totp":
+                    if not creds:
+                        raise ApiError(400, "no passkeys or FIDO2 keys on this account - "
+                                            "use the Shrike board or a recovery code")
+                    return 200, {"mode": "get", "publicKey": {
+                        "challenge": wa.b64u(challenge), "rpId": self.cfg.rp_id, "timeout": 120000,
+                        "userVerification": uv, "allowCredentials": creds}}, None, False
+                if s["stage"] == "reg_key":
+                    uname, handle = s["pending"]["username"], bytes.fromhex(s["pending"]["handle"])
+                else:
+                    u = self.user(s["uid"])
+                    uname, handle = u["username"], u["handle"]
+                    if not handle:
+                        handle = os.urandom(16)
+                        self.store.ex("UPDATE users SET handle=? WHERE id=?", handle, u["id"])
+                return 200, {"mode": "create", "publicKey": {
+                    "challenge": wa.b64u(challenge),
+                    "rp": {"id": self.cfg.rp_id, "name": self.cfg.issuer},
+                    "user": {"id": wa.b64u(handle), "name": uname, "displayName": uname},
+                    "pubKeyCredParams": [{"type": "public-key", "alg": wa.ALG_ES256}],
+                    "timeout": 120000, "attestation": "none",
+                    "authenticatorSelection": {"residentKey": "preferred", "userVerification": uv},
+                    "excludeCredentials": creds}}, None, False
+
+            if route == ("POST", "/api/webauthn/register/finish"):
+                self.require_stage(s, "reg_key", "full")
+                if s["stage"] == "full":
+                    self.require_fresh(s)
+                chal = self.take_wa(s, "create")
+                try:
+                    r = wa.verify_registration(self.cfg.rp_id, self.cfg.origins, chal,
+                                               wa.b64u_dec(body.get("clientDataJSON")),
+                                               wa.b64u_dec(body.get("attestationObject")),
+                                               require_uv=self.cfg.require_uv)
+                except wa.WebAuthnError as e:
+                    raise ApiError(400, f"passkey not accepted: {e}")
+                tr = [t for t in body.get("transports") or [] if t in
+                      ("usb", "nfc", "ble", "internal", "hybrid", "smart-card")] if isinstance(
+                    body.get("transports"), list) else []
+                return self.add_key(s, ctx, ip, now, cred=r["credId"], pub=r["publicKey"],
+                                    dev=r["aaguid"], attpub=b"", kind="webauthn", transports=tr,
+                                    name=body.get("name"))
+
+            if route == ("POST", "/api/webauthn/auth/finish"):
+                self.require_stage(s, "totp")
+                u = self.user(s["uid"])
+                self.check_locked(u)
+                chal = self.take_wa(s, "get")
+                try:
+                    cred = wa.b64u_dec(body.get("id"))
+                    cdj = wa.b64u_dec(body.get("clientDataJSON"))
+                    adata = wa.b64u_dec(body.get("authenticatorData"))
+                    sig = wa.b64u_dec(body.get("signature"))
+                except wa.WebAuthnError as e:
+                    raise ApiError(400, str(e))
+                k = self.store.q1("SELECT * FROM keys WHERE cred_id=? AND user_id=? AND kind='webauthn'",
+                                  cred, u["id"])
+                if not k:
+                    self.fail(u, ip, "unknown-passkey", sid)
+                    raise ApiError(401, "this passkey is not registered to the account")
+                try:
+                    r = wa.verify_assertion(self.cfg.rp_id, self.cfg.origins, chal, k["pubkey"], k["counter"],
+                                            cdj, adata, sig, require_uv=self.cfg.require_uv)
+                except wa.WebAuthnError as e:
+                    self.fail(u, ip, "passkey", sid)
+                    raise ApiError(401, f"passkey check failed: {e}")
+                self.store.ex("UPDATE keys SET counter=?, last_used=? WHERE id=?", r["signCount"], now, k["id"])
+                self.store.ex("UPDATE users SET failures=0, locked_until=0 WHERE id=?", u["id"])
+                self.store.audit(u["id"], f"login-ok:passkey:{k['id']}", ip, now)
+                rotate()
+                self.set_stage(ctx["s"], "full")
+                ctx["s"]["auth"] = "webauthn"
+                return 200, {"ok": True, "key": k["name"]}, ctx["set_sid"], False
+
+            # -------------------------------------------- Sign-In with Ethereum (EIP-4361)
+            if route == ("POST", "/api/siwe/begin"):
+                mode = body.get("mode", "login")
+                if mode not in ("login", "link"):
+                    raise ApiError(400, "mode must be login or link")
+                addr = body.get("address")
+                if not eth.valid_address(addr):
+                    raise ApiError(400, "not a valid Ethereum address")
+                try:
+                    chain = int(body.get("chainId", 1))
+                    assert 1 <= chain < 2 ** 53
+                except (TypeError, ValueError, AssertionError):
+                    raise ApiError(400, "bad chainId")
+                if mode == "link":
+                    self.require_fresh(s)
+                else:
+                    s = ensure_session()
+                addr = eth.checksum(addr)
+                msg = eth.siwe_message(urlparse(self.cfg.origin).netloc, addr, self.cfg.origin, chain,
+                                       secrets.token_hex(12), self.iso(now), self.iso(now + SIWE_TTL),
+                                       self.cfg.siwe_statement)
+                s["siwe"] = {"msg": msg, "addr": addr, "exp": now + SIWE_TTL, "mode": mode}
+                return 200, {"message": msg}, ctx["set_sid"], False
+
+            if route == ("POST", "/api/siwe/finish"):
+                w = s.pop("siwe", None) if s else None
+                if not w or now > w["exp"]:
+                    raise ApiError(400, "sign-in message missing or expired - try again")
+                sig_hex = str(body.get("signature", "")).removeprefix("0x")
+                try:
+                    sig = bytes.fromhex(sig_hex)
+                    assert len(sig) == 65
+                except (ValueError, AssertionError):
+                    raise ApiError(400, "signature must be 65 bytes hex")
+                got = eth.recover_personal(w["msg"].encode(), sig)
+                if not got or got.lower() != w["addr"].lower():
+                    raise ApiError(401, "the signature does not come from this wallet")
+                a = w["addr"].lower()
+                if w["mode"] == "link":
+                    self.require_fresh(s)
+                    if self.store.q1("SELECT 1 FROM wallets WHERE address=?", a):
+                        raise ApiError(409, "this wallet is already linked to an account")
+                    name = re.sub(r"[^\w .-]", "", str(body.get("name", "")))[:40].strip() or "Wallet"
+                    self.store.ex("INSERT INTO wallets(user_id,address,name,created) VALUES(?,?,?,?)",
+                                  s["uid"], a, name, now)
+                    self.store.audit(s["uid"], f"wallet-linked:{w['addr']}", ip, now)
+                    return 200, {"wallets": self.wallet_rows(s["uid"])}, None, False
+                row = self.store.q1("SELECT * FROM wallets WHERE address=?", a)
+                if not row:
+                    raise ApiError(401, "this wallet is not linked to an account - sign in with your "
+                                        "password once and link it on the account page")
+                u = self.user(row["user_id"])
+                self.check_locked(u)
+                self.store.ex("UPDATE wallets SET last_used=? WHERE id=?", now, row["id"])
+                rotate()
+                s = ctx["s"]
+                s.clear()
+                s.update(created=now, last=now, uid=u["id"], factor1="wallet")
+                self.set_stage(s, "pw")
+                self.store.audit(u["id"], f"wallet-ok:{w['addr']}", ip, now)
+                return 200, {"next": "totp", "username": u["username"]}, ctx["set_sid"], False
+
+            if route == ("POST", "/api/wallets/delete"):
+                self.require_fresh(s)
+                cur = self.store.ex("DELETE FROM wallets WHERE id=? AND user_id=?", body.get("id"), s["uid"])
+                if cur.rowcount != 1:
+                    raise ApiError(404, "no such wallet")
+                self.store.audit(s["uid"], f"wallet-removed:{body.get('id')}", ip, now)
+                return 200, {"wallets": self.wallet_rows(s["uid"])}, None, False
 
             # -------------------------------------------- account
             if route == ("GET", "/api/keys"):
@@ -609,11 +857,12 @@ class App:
                 events = [dict(r) for r in self.store.qa(
                     "SELECT ts, event, ip FROM audit WHERE user_id=? ORDER BY id DESC LIMIT 15", u["id"])]
                 return 200, {"username": u["username"], "keys": self.key_rows(u["id"]),
+                             "wallets": self.wallet_rows(u["id"]), "auth": s.get("auth"),
                              "recoveryLeft": left, "events": events,
                              "bootId": s.get("boot_id"),
                              "presenceAgo": (now - s["presence_at"]) if s.get("boot_pub") else None,
                              "presenceTtl": PRESENCE_TTL,
-                             "unboundLeft": None if s.get("boot_pub")
+                             "unboundLeft": None if s.get("boot_pub") or s.get("auth") == "webauthn"
                              else max(0, FRESH_TTL - (now - s.get("full_at", now)))}, None, False
 
             if route == ("POST", "/api/keys/delete"):
@@ -665,6 +914,16 @@ def make_handler(app: App):
     class Handler(BaseHTTPRequestHandler):
         server_version = "ShrikeFi3FA"
         sys_version = ""
+        timeout = 20                                  # slow clients cannot hold a thread forever
+        protocol_version = "HTTP/1.1"
+
+        def client_ip(self):
+            ip = self.client_address[0]
+            if app.cfg.trust_proxy:                   # the proxy appends the real client last
+                xff = self.headers.get("X-Forwarded-For", "")
+                if xff:
+                    ip = xff.split(",")[-1].strip() or ip
+            return ip
 
         def log_message(self, fmt, *args):           # never log bodies (passwords, codes)
             sys.stderr.write(f"{self.address_string()} {self.command} {self.path.split('?')[0]} "
@@ -677,8 +936,13 @@ def make_handler(app: App):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy",
                              "default-src 'self'; script-src 'self'; style-src 'self'; "
-                             "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
-                             "base-uri 'none'; form-action 'none'")
+                             "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; "
+                             "manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'")
+            self.send_header("Permissions-Policy",
+                             "camera=(self), serial=(self), bluetooth=(self), usb=(), microphone=(), "
+                             "geolocation=(), publickey-credentials-get=(self), "
+                             "publickey-credentials-create=(self)")
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
             if app.cfg.secure_cookie:
                 self.send_header("Strict-Transport-Security", "max-age=31536000")
 
@@ -690,22 +954,22 @@ def make_handler(app: App):
             self.send_header("Content-Length", str(len(data)))
             attrs = "; HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if app.cfg.secure_cookie else "")
             if set_sid:
-                self.send_header("Set-Cookie", f"{COOKIE}={set_sid}{attrs}")
+                self.send_header("Set-Cookie", f"{app.cfg.cookie}={set_sid}{attrs}")
             elif clear:
-                self.send_header("Set-Cookie", f"{COOKIE}=; Max-Age=0{attrs}")
+                self.send_header("Set-Cookie", f"{app.cfg.cookie}=; Max-Age=0{attrs}")
             self.end_headers()
             self.wfile.write(data)
 
         def sid(self):
             c = SimpleCookie(self.headers.get("Cookie", ""))
-            return c[COOKIE].value if COOKIE in c else None
+            return c[app.cfg.cookie].value if app.cfg.cookie in c else None
 
         def api(self, method):
             path = urlparse(self.path).path
             body = {}
             if method == "POST":
                 origin = self.headers.get("Origin")
-                if origin and origin != app.cfg.origin:
+                if origin and origin not in app.cfg.origins:
                     return self.send_json(403, {"error": "bad origin"})
                 if self.headers.get("X-Shrike") != "1" or \
                         not self.headers.get("Content-Type", "").startswith("application/json"):
@@ -719,14 +983,14 @@ def make_handler(app: App):
                 except (ValueError, AssertionError):
                     return self.send_json(400, {"error": "invalid JSON"})
             try:
-                st, out, set_sid, clear = app.handle(method, path, body, self.sid(), self.client_address[0])
+                st, out, set_sid, clear = app.handle(method, path, body, self.sid(), self.client_ip())
                 self.send_json(st, out, set_sid, clear)
             except ApiError as e:
                 self.send_json(e.status, {"error": e.msg, **e.extra})
 
         def do_GET(self):
             path = urlparse(self.path).path
-            if path.startswith("/api/"):
+            if path.startswith("/api/") or path == "/healthz":
                 return self.api("GET")
             f = STATIC_FILES.get(path)
             if not f or not (STATIC / f[0]).is_file():
@@ -749,8 +1013,38 @@ def make_handler(app: App):
 
 def make_server(cfg: Config):
     app = App(cfg)
+    ThreadingHTTPServer.daemon_threads = True
+    ThreadingHTTPServer.allow_reuse_address = True
     httpd = ThreadingHTTPServer((cfg.host, cfg.port), make_handler(app))
     return httpd, app
+
+
+def backup_once(db_path: str, out_dir: str, keep: int = 48) -> str:
+    """Consistent online copy of the live database (SQLite backup API)."""
+    os.makedirs(out_dir, exist_ok=True)
+    name = os.path.join(out_dir, time.strftime("shrike-%Y%m%d-%H%M%S.db", time.gmtime()))
+    src = sqlite3.connect(db_path)
+    dst = sqlite3.connect(name)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    os.chmod(name, 0o600)
+    old = sorted(f for f in os.listdir(out_dir) if f.startswith("shrike-") and f.endswith(".db"))
+    for f in old[:-keep]:
+        os.remove(os.path.join(out_dir, f))
+    return name
+
+
+def backup_loop(cfg: Config, stop: threading.Event, every_s: int = 3600):
+    delay = 60                                         # first copy a minute after start, then hourly
+    while not stop.wait(delay):
+        delay = every_s
+        try:
+            print(f"backup: {backup_once(cfg.db, cfg.backup_dir)}", flush=True)
+        except (OSError, sqlite3.Error) as e:
+            print(f"backup FAILED: {e}", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":
@@ -759,7 +1053,18 @@ if __name__ == "__main__":
     print(f"ShrikeFi 3FA server on http://{cfg.host}:{cfg.port}  (origin {cfg.origin}, rpId {cfg.rp_id})")
     if cfg.allowed_devices:
         print(f"allowed devices: {', '.join(sorted(cfg.allowed_devices))}")
+    stop = threading.Event()
+    if cfg.backup_dir:
+        threading.Thread(target=backup_loop, args=(cfg, stop), daemon=True).start()
+        print(f"hourly backups -> {cfg.backup_dir}")
+
+    def graceful(*_):                                  # docker stop / systemd: finish requests, exit
+        stop.set()
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, graceful)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        app.store.db.close()

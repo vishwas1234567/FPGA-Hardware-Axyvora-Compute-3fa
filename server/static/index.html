@@ -4,8 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ShrikeFi 3FA</title>
+  <meta name="theme-color" content="#2f5bea">
+  <meta name="description" content="Three-factor sign-in: password or Ethereum wallet, authenticator code, and the Shrike-fi hardware key or a passkey.">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
   <link rel="stylesheet" href="/style.css">
   <script src="/vendor/qrcode.min.js" defer></script>
+  <script src="/shrike-key.js" defer></script>
+  <script src="/webauthn-client.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -17,7 +24,10 @@
       <p class="sub">Password · Authenticator app · Shrike-fi hardware key</p>
     </div>
   </div>
-  <div id="devPill" class="pill off" title="Shrike-fi board">board: not connected</div>
+  <nav class="row">
+    <a class="navlink" href="/vault">Authenticator vault</a>
+    <div id="devPill" class="pill off" title="Shrike-fi board">board: not connected</div>
+  </nav>
 </header>
 
 <main class="layout">
@@ -41,6 +51,11 @@
         <label>Username <input name="username" autocomplete="username" required></label>
         <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
         <button class="primary" type="submit">Continue</button>
+        <div class="or"><span>or replace the password with your wallet</span></div>
+        <div class="row">
+          <button type="button" id="btnSiwe">Sign in with Ethereum wallet</button>
+          <button type="button" id="btnSiweBoard" class="link">use the Shrike board's wallet</button>
+        </div>
       </form>
       <form id="f-register" class="form" hidden>
         <label>Username <input name="username" autocomplete="username" pattern="[a-zA-Z0-9_.\-]{3,32}" required></label>
@@ -92,7 +107,11 @@
         <p id="matchVerdict" class="verdict"></p>
       </div>
       <label id="keyNameWrap" hidden>Name for this key <input id="keyName" maxlength="40" value="axyvoracomputelabs"></label>
-      <button class="primary" id="btnUseKey">Use security key</button>
+      <div class="row">
+        <button class="primary" id="btnUseKey">Use security key</button>
+        <button id="btnPasskey">Use passkey or FIDO2 key</button>
+      </div>
+      <p class="hint" id="passkeyHint">Passkeys work on every device: the Shrike-fi board in FIDO2 mode over USB-C, a YubiKey, or the passkey saved on your phone or laptop.</p>
       <div class="alt">
         <button class="link" id="btnRecovery" hidden>Lost your board? Use a recovery code</button>
         <button class="link" data-action="logout">Cancel</button>
@@ -131,7 +150,23 @@
           <tbody id="keyRows"></tbody>
         </table>
       </div>
-      <button id="btnAddKey">+ Add another security key</button>
+      <div class="row">
+        <button id="btnAddKey">+ Add Shrike board</button>
+        <button id="btnAddPasskey">+ Add passkey / FIDO2 key</button>
+      </div>
+
+      <h3>Ethereum wallets</h3>
+      <p class="hint">A linked wallet can replace the password (Sign-In with Ethereum, EIP-4361). The authenticator code and the security key are still required.</p>
+      <div class="tablewrap">
+        <table class="keys">
+          <thead><tr><th>Name</th><th>Address</th><th>Last used</th><th></th></tr></thead>
+          <tbody id="walletRows"></tbody>
+        </table>
+      </div>
+      <div class="row">
+        <button id="btnLinkWallet">+ Link wallet (MetaMask, Rabby, Coinbase…)</button>
+        <button id="btnLinkBoardWallet">+ Link the Shrike board's wallet</button>
+      </div>
 
       <h3>Recovery codes</h3>
       <p><span id="recLeft"></span> unused. <button class="link" id="btnRegen">Generate new codes</button></p>
@@ -144,8 +179,12 @@
   <!-- ================================================== board panel -->
   <aside class="card device">
     <h2>Shrike-fi board</h2>
-    <p id="devHint" class="hint">Works in Chrome or Edge over USB (Web Serial). Close the Arduino Serial Monitor first.</p>
-    <button id="btnConnect">Connect board</button>
+    <p id="devHint" class="hint">Works in Chrome or Edge over USB (Web Serial). Close the Arduino Serial Monitor first. Once allowed, the board reconnects by itself when plugged in.</p>
+    <div class="row">
+      <button id="btnConnect">Connect over USB</button>
+      <button id="btnConnectBle">Connect over Bluetooth</button>
+    </div>
+    <button id="btnSwitch" class="link" hidden>Use a different board</button>
     <dl class="kv" id="devInfo" hidden>
       <dt>Name</dt><dd id="devName">—</dd>
       <dt>Device id</dt><dd id="devId">—</dd>
