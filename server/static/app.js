@@ -150,7 +150,7 @@ const dev = {
     const r = await this.request(`pin ${pin}`, 8000, "pin ******");
     if (r.status !== "OK") throw new Error(`board: ${r.reason.replace(/-/g, " ")}`);
     ui.pressHint(true);
-    for (let t = 0; t < 120 && !this.ready; t++) await sleep(100);   // 12 s button window
+    for (let t = 0; t < 480 && !this.ready; t++) await sleep(25);    // 12 s button window
     ui.pressHint(false);
     if (!this.ready) throw new Error("button was not pressed in time - unlock again");
   },
@@ -164,6 +164,8 @@ function log(text) {
 }
 
 // ================================================================ UI ==
+const DEVICE_NAME = "axyvoracomputelabs";
+let keyAfterUnlock = false;   // "Use security key" pressed while locked: continue right after PIN + button
 const VIEWS = ["v-home", "v-totp", "v-reg-totp", "v-key", "v-codes", "v-account"];
 const state = { stage: null, username: null, keyMode: null, codesNext: null };
 
@@ -196,6 +198,7 @@ const ui = {
     if (dev.info) {
       $("devId").textContent = dev.info.device === "none" ? "(created on first use)" : dev.info.device;
       $("devFw").textContent = dev.info.fw;
+      $("devName").textContent = dev.info.name || DEVICE_NAME;
     }
     $("devState").textContent = dev.ready ? "unlocked (60 s session)" : "locked";
     $("ks-conn").className = dev.connected ? "done" : "cur";
@@ -311,12 +314,15 @@ function openKey(mode) {
     ? "The board creates a new key pair for this site. Only its public key leaves the board."
     : "The board signs a one-time challenge from the server with the key you registered.";
   $("keyNameWrap").hidden = !reg;
+  $("keyName").value = (dev.info && dev.info.name) || DEVICE_NAME;
   $("btnRecovery").hidden = mode !== "login";
   $("f-recovery").hidden = true;
   $("matchBox").hidden = true;
   $("btnUseKey").textContent = reg ? "Register security key" : "Use security key";
   ui.device();
   ui.show("v-key");
+  // board already unlocked: start straight away, no extra click
+  if (mode === "login" && dev.connected && dev.ready) $("btnUseKey").click();
 }
 
 function showMatch(serverCode) {
@@ -338,9 +344,10 @@ function showMatch(serverCode) {
 async function ensureBoard() {
   if (!dev.connected) await dev.connect();
   if (!dev.ready) {
+    keyAfterUnlock = true;
     $("f-pin").hidden = false;
     $("f-pin").querySelector("input").focus();
-    throw new Error("Unlock the board first: enter the device PIN in the panel on the right.");
+    throw new Error("Enter the device PIN on the right and press the board's button - sign-in continues automatically.");
   }
 }
 
@@ -575,7 +582,12 @@ $("f-pin").addEventListener("submit", (ev) => {
   guarded(ev.submitter, async () => {
     if (!/^\d{6}$/.test(pin)) throw new Error("device PIN is 6 digits");
     await dev.unlock(pin);
-    ui.msg("Board unlocked. Now use the security key.", "ok");
+    if (!$("v-key").hidden && (keyAfterUnlock || state.keyMode === "login")) {
+      keyAfterUnlock = false;
+      $("btnUseKey").click();                       // continue the key step without another click
+    } else {
+      ui.msg("Board unlocked. Now use the security key.", "ok");
+    }
   });
 });
 

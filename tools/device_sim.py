@@ -62,7 +62,7 @@ class SimDevice:
 
     # ---- commands: return the exact SK line the firmware would print ----
     def info(self) -> str:
-        return (f"SK OK info fw={self.FW} device={skp.device_id(self.att_pub)} "
+        return (f"SK OK info fw={self.FW} name=axyvoracomputelabs device={skp.device_id(self.att_pub)} "
                 f"attpub={self.att_pub.hex()} counter={self.counter} ready={int(self.unlocked)}")
 
     def register(self, rp_hex: str, cdh_hex: str, approve: bool = True) -> str:

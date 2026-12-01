@@ -29,8 +29,10 @@ The board is also factor 3 of a website login served by `server/app.py`:
 ```
 python3 server/app.py                         # standard library only, no pip install
 open http://localhost:8080 in Chrome or Edge  # Web Serial talks to the board over USB
-python3 -m unittest discover -s tests -v      # 13 end-to-end tests with a simulated board
+python3 -m unittest discover -s tests -v      # 20 end-to-end tests with a simulated board
 ```
+
+The board identifies itself as **axyvoracomputelabs** (`DEVICE_NAME` in the sketch). That name is the default key name when you register it, and you can rename it on the account page.
 
 How the keys work:
 * **Unlimited keys.** The board derives a separate P-256 key pair for every site and every registration from one sealed master secret. One account can register several boards and works with any of them. Register two boards so you have a backup.

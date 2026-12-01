@@ -91,7 +91,7 @@
         <div><small>Your board says</small><b id="codeDevice">waiting…</b></div>
         <p id="matchVerdict" class="verdict"></p>
       </div>
-      <label id="keyNameWrap" hidden>Name for this key <input id="keyName" maxlength="40" value="Shrike-fi key"></label>
+      <label id="keyNameWrap" hidden>Name for this key <input id="keyName" maxlength="40" value="axyvoracomputelabs"></label>
       <button class="primary" id="btnUseKey">Use security key</button>
       <div class="alt">
         <button class="link" id="btnRecovery" hidden>Lost your board? Use a recovery code</button>
@@ -147,6 +147,7 @@
     <p id="devHint" class="hint">Works in Chrome or Edge over USB (Web Serial). Close the Arduino Serial Monitor first.</p>
     <button id="btnConnect">Connect board</button>
     <dl class="kv" id="devInfo" hidden>
+      <dt>Name</dt><dd id="devName">—</dd>
       <dt>Device id</dt><dd id="devId">—</dd>
       <dt>Firmware</dt><dd id="devFw">—</dd>
       <dt>State</dt><dd id="devState">locked</dd>

@@ -471,7 +471,7 @@ class App:
                     raise ApiError(403, f"device {dev} is not on the allowed list")
                 if self.store.q1("SELECT 1 FROM keys WHERE cred_id=?", cred):
                     raise ApiError(409, "credential already registered")
-                name = re.sub(r"[^\w .-]", "", str(body.get("name", "")))[:40].strip() or "Shrike-fi key"
+                name = re.sub(r"[^\w .-]", "", str(body.get("name", "")))[:40].strip() or "axyvoracomputelabs"
                 codes = None
                 note = None
                 with self.store.db:

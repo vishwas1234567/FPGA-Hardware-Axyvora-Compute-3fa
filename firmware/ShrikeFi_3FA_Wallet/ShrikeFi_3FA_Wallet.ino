@@ -44,7 +44,9 @@ static const char* BITSTREAM = "/FPGA_bitstream_MCU.bin";
 // SHA-256 of FPGA_bitstream_MCU.bin (64 hex). Boot prints it; paste it here.
 static const char* BITSTREAM_SHA256 = "";
 
-#define FW_VERSION            "2.1"
+#define FW_VERSION            "2.2"
+#define DEVICE_NAME           "axyvoracomputelabs"   // key name shown on the web page (no spaces)
+#define POLL_MS               20      // FPGA status poll; 20 ms = instant button response
 #define PBKDF2_ITERS          30000   // ~1 s on ESP32-S3
 #define FREE_FAILS            3       // failures before the persistent back-off starts
 #define WIPE_AFTER_FAILS      0       // 0 = never; e.g. 20 = erase everything after 20 failures
@@ -319,6 +321,7 @@ void logout(const char* msg) {
 }
 
 // called once when the FPGA reports the button press for our PIN
+static bool skEnsureMaster();
 void onDeviceAuth(const FpgaResp& r) {
   devAuth = true;
   devSid  = r.sid;
@@ -328,6 +331,8 @@ void onDeviceAuth(const FpgaResp& r) {
   if (enrolled) Serial.println("For the wallet also enter:  totp <6 digits>");
   Serial.println("SK EVT ready");
   digitalWrite(PIN_MCU_LED, HIGH);
+  // decrypt the key master now (PBKDF2 ~1 s) so register/sign-in answer instantly
+  if (prefs.isKey("skm")) skEnsureMaster();
 }
 
 // =================================================================== TOTP ==
@@ -700,7 +705,7 @@ static bool skEnsureMaster() {
 void skInfo() {
   uint8_t attpub[65], did[32];
   bool have = prefs.getBytes("skatt", attpub, 65) == 65;
-  Serial.printf("SK OK info fw=%s device=", FW_VERSION);
+  Serial.printf("SK OK info fw=%s name=%s device=", FW_VERSION, DEVICE_NAME);
   if (have) {
     const uint8_t* p[1] = { attpub }; size_t l[1] = { 65 };
     sha256(p, l, 1, did);
@@ -1131,7 +1136,7 @@ void syncTime() {
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   configTime(0, 0, NTP1, NTP2);
   uint32_t t0 = millis();
-  while (millis() - t0 < 20000 && sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED) delay(200);
+  while (millis() - t0 < 8000 && sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED) delay(200);
   bool ok = sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED || timeValid();
   radioOff();
   lastNtpMs = millis();
@@ -1248,7 +1253,7 @@ void setup() {
     uint8_t h[32]; sha256(p, l, 2, h);
     snprintf(bootTag, sizeof(bootTag), "%02x%02x%02x%02x", h[0], h[1], h[2], h[3]);
   }
-  Serial.printf("* new random boot key for this power-on: %s\n", bootTag);
+  Serial.printf("* %s - new random boot key for this power-on: %s\n", DEVICE_NAME, bootTag);
 
   // 4) clock for the wallet TOTP, then radio off
   syncTime();
@@ -1264,7 +1269,7 @@ void setup() {
 
 void loop() {
   static uint32_t lastPoll = 0;
-  if (millis() - lastPoll >= 100) {
+  if (millis() - lastPoll >= POLL_MS) {
     lastPoll = millis();
     FpgaResp r = fpgaStatus();
 
